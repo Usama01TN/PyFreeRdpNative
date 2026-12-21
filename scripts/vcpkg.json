@@ -36,6 +36,16 @@
         }
       ]
     },
+    "x264": {
+      "description": "Opt-in GPL FFmpeg encoder for media-gpl, combined with media and usb",
+      "dependencies": [
+        {
+          "name": "ffmpeg",
+          "default-features": false,
+          "features": ["gpl", "x264"]
+        }
+      ]
+    },
     "usb": {
       "description": "libusb for the urbdrc channel",
       "dependencies": ["libusb"]

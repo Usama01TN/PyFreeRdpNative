@@ -11,9 +11,8 @@ on every Python version, because pyfreerdpnative loads the libraries with ctypes
 rather than linking against libpython - so the wheels are tagged
 `py3-none-<platform>` instead of `cp312-cp312-<platform>`.
 
-Android and iOS are deliberately not turned into wheels: those platforms
-install code as part of an app bundle, not with pip. They are copied to the
-output directory as archives instead.
+Android and iOS can produce both platform wheels and app archives. The
+opt-in media-gpl edition always gets a distinct distribution name.
 
 Style: Py2-compatible syntax. Runs on Python 3.
 """
@@ -23,6 +22,7 @@ from __future__ import print_function
 import argparse
 import glob
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -33,7 +33,7 @@ import zipfile
 # Bumped whenever the CLI changes; the workflow asks for the version it was
 # written against so a stale copy fails with an explanation rather than
 # "unrecognized arguments".
-PACKAGE_SCRIPT_VERSION = 4
+PACKAGE_SCRIPT_VERSION = 5
 
 
 # Artifact platform name -> wheel platform tag.
@@ -91,14 +91,17 @@ IOS_SDKS = {
 # eight per platform - but a wheel filename only encodes the platform. Pick
 # deliberately instead of letting the last one win.
 PROFILE_RANK = {"full": 0, "minimal": 1}
-EDITION_RANK = {"media": 0, "ffmpeg": 1, "openh264": 2, "standard": 3}
+EDITION_RANK = {"media": 0, "ffmpeg": 1, "openh264": 2, "standard": 3, "media-gpl": 4}
 
 
 def variant_of(name):
     """(profile, edition) parsed out of an artifact directory name."""
     profile = next((p for p in PROFILE_RANK if "-" + p + "-" in name), None)
-    edition = next((e for e in EDITION_RANK if name.endswith("-" + e)
-                    or ("-" + e + "-") in name), None)
+    # The edition may be followed by -static (iOS) or a Windows
+    # toolset suffix. Match media-gpl before its shorter media prefix.
+    stem = name.rsplit("-" + profile + "-", 1)[-1] if profile else name
+    match = re.search(r"(?:^|-)(media-gpl|media|ffmpeg|openh264|standard)(?=[.-]|$)", stem)
+    edition = match.group(1) if match else None
     return profile, edition
 
 
@@ -125,7 +128,6 @@ def rename_package(root, new_name):
     Rename the distribution inside an unpacked wheel: the dist-info directory
     (wheel pack derives the filename from it) and the Name in METADATA.
     """
-    import re
     dist_infos = glob.glob(os.path.join(root, "*.dist-info"))
     if len(dist_infos) != 1:
         raise SystemExit("expected one dist-info, found {0}".format(dist_infos))
@@ -140,6 +142,17 @@ def rename_package(root, new_name):
         lines = fh.read().splitlines()
     lines = ["Name: {0}".format(new_name) if l.startswith("Name: ") else l
              for l in lines]
+    if new_name.endswith("-media-gpl"):
+        # The Python source retains its Apache license. The wheel also
+        # contains GPL-enabled FFmpeg and x264.
+        i = lines.index("License-Expression: Apache-2.0")
+        lines[i] += " AND GPL-2.0-or-later"
+        licenses = os.path.join(new, "licenses")
+        os.makedirs(licenses, exist_ok=True)
+        for component in ("ffmpeg", "x264"):
+            fn = component + "-COPYING.txt"
+            shutil.copy2(os.path.join(root, "pyfreerdpnative", "_libs", fn), licenses)
+            lines.insert(i + 1, "License-File: " + fn)
     with open(meta, "w") as fh:
         fh.write("\n".join(lines) + "\n")
 
@@ -153,6 +166,9 @@ def choose_variants(entries, want_profile, want_edition, key_of):
     best = {}
     for entry, key in entries:
         profile, edition = variant_of(os.path.basename(entry))
+        # No implicit fallback across the GPL boundary in either direction.
+        if (edition == "media-gpl") != (want_edition == "media-gpl"):
+            continue
         exact = ((want_profile is None or profile == want_profile)
                  and (want_edition is None or edition == want_edition))
         rank = (0 if exact else 1,
@@ -299,6 +315,14 @@ def wheel_with_libs(base_wheel, libs_dir, bin_dir, tag, outdir, name=None):
     pack regenerates RECORD with hashes for the new files, which `wheel
     tags` (and pip's install-time verification) require.
     """
+    is_gpl = bool(name and name.endswith("-media-gpl"))
+    has_x264 = any("x264" in fn.lower() for fn in os.listdir(libs_dir))
+    if has_x264 != is_gpl:
+        raise SystemExit("media-gpl artifact and wheel name disagree: " + libs_dir)
+    if is_gpl:
+        for name_part in ("ffmpeg", "x264"):
+            if not os.path.isfile(os.path.join(libs_dir, name_part + "-COPYING.txt")):
+                raise SystemExit("Missing media-gpl license for " + name_part)
     tmp = tempfile.mkdtemp(prefix="whl-")
     run([sys.executable, "-m", "wheel", "unpack", base_wheel, "-d", tmp])
     roots = [os.path.join(tmp, d) for d in os.listdir(tmp)
@@ -306,9 +330,6 @@ def wheel_with_libs(base_wheel, libs_dir, bin_dir, tag, outdir, name=None):
     if len(roots) != 1:
         raise SystemExit("unexpected unpack layout: {0}".format(roots))
     root = roots[0]
-
-    if name and name != BASE_NAME:
-        rename_package(root, name)
 
     for src_dir, arc_root in ((libs_dir, "_libs"), (bin_dir, "_bin")):
         if not src_dir or not os.path.isdir(src_dir):
@@ -319,6 +340,9 @@ def wheel_with_libs(base_wheel, libs_dir, bin_dir, tag, outdir, name=None):
         # copy2 keeps the executable bit; symlinks are followed so the wheel
         # stays self-contained (zip has no portable symlink support).
         shutil.copytree(src_dir, dest, symlinks=False)
+
+    if name and name != BASE_NAME:
+        rename_package(root, name)
 
     packed = tempfile.mkdtemp(prefix="whl-out-")
     # Root-Is-Purelib must be false: the wheel carries platform binaries, so
@@ -375,8 +399,7 @@ def main():
     p.add_argument("--profile", choices=("full", "minimal"), default="full",
                    help="which build profile to publish when a platform has "
                         "several artifacts (default: full).")
-    p.add_argument("--edition", choices=("standard", "ffmpeg", "openh264",
-                                         "media"), default="media",
+    p.add_argument("--edition", choices=tuple(EDITION_RANK), default="media",
                    help="which media edition to publish (default: media).")
     p.add_argument("--mobile", choices=("wheel", "archive", "both"),
                    default="both",
@@ -414,6 +437,20 @@ def main():
         raise SystemExit("nothing in {0}".format(args.artifacts))
 
     work = tempfile.mkdtemp(prefix="pkg-")
+    # A developer may package from a checkout containing a local GPL
+    # build. Never put those libraries in the generic base wheel or sdist.
+    local_libs = os.path.join(args.repo, "pyfreerdpnative", "_libs")
+    if (glob.glob(os.path.join(local_libs, "**", "*x264*"), recursive=True)
+            or (os.path.isdir(local_libs) and any(
+                variant_of(os.path.basename(e))[1] == "media-gpl" for e in entries))):
+        clean = os.path.join(work, "source")
+        os.makedirs(clean)
+        for fn in ("LICENSE", "README.md", "pyproject.toml", "setup.py"):
+            shutil.copy2(os.path.join(args.repo, fn), clean)
+        for sub in ("pyfreerdpnative", "tests"):
+            shutil.copytree(os.path.join(args.repo, sub), os.path.join(clean, sub),
+                            ignore=shutil.ignore_patterns("__pycache__", "_libs"))
+        args.repo = clean
     base = build_base_wheel(args.repo, work)
     log("base wheel: {0}".format(os.path.basename(base)))
 
@@ -462,7 +499,7 @@ def main():
                 whl = wheel_with_libs(base, os.path.join(root, "_libs"),
                                       None, mtag, outdir,
                                       name=package_name(prof, ed)
-                                      if args.all_variants else None)
+                                      if args.all_variants or ed == "media-gpl" else None)
                 log("{0} -> {1}".format(name, os.path.basename(whl)))
                 made.append(whl)
             continue
@@ -479,7 +516,7 @@ def main():
         prof, ed = variant_of(name)
         whl = wheel_with_libs(base, libs, bins, PLATFORM_TAGS[plat], outdir,
                               name=package_name(prof, ed)
-                              if args.all_variants else None)
+                              if args.all_variants or ed == "media-gpl" else None)
         log("{0} -> {1}".format(name, os.path.basename(whl)))
         made.append(whl)
 

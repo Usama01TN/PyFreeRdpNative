@@ -49,6 +49,31 @@ environments in the repository settings; no API tokens are stored).
 Publish to TestPyPI first; `pip install --index-url https://test.pypi.org/simple/ pyfreerdpnative`
 exercises the whole path.
 
+## Publishing the x264 edition
+
+Run **build-freerdp** manually with **editions** set to `media-gpl`.
+For a review build leave `publish_release` unchecked. The default `all`
+matrix and release builds continue to produce the original editions.
+
+For local packaging, put the staged `_libs` inside a directory named
+`artifacts/freerdp-3.35.0-<platform>-<profile>-media-gpl/`. Run
+`python scripts/package_wheels.py artifacts/ --edition media-gpl --profile full -o dist/`
+or use `--all-variants` to package both profiles together. The packager
+keeps the generic source archive free of staged x264 binaries.
+
+| Profile | Explicit `packages` selection for `release.yml` |
+|---|---|
+| full | `pyfreerdpnative-media-gpl` |
+| minimal | `pyfreerdpnative-minimal-media-gpl` |
+
+Leaving `packages` blank excludes both x264 wheels. Each includes the x264
+and FFmpeg license files under `_libs` and the wheel's license directory.
+Before distributing binaries, review [FFmpeg's license](https://ffmpeg.org/legal.html)
+and [x264's terms](https://www.videolan.org/developers/x264.html), including
+the source distribution requirements. Retain the matching source, patches
+and build instructions for each release. The dependency pins are in
+`scripts/build_deps.py` and the Windows baseline is in `scripts/vcpkg.json`.
+
 ## Version bumps
 
 - **FreeRDP version:** change the `freerdp_ref` default in `build-freerdp.yml`

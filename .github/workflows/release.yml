@@ -31,7 +31,7 @@ on:
         type: choice
         options: [testpypi, pypi]
       packages:
-        description: "Comma-separated pip package names to publish (blank = all variants)"
+        description: "Comma-separated pip package names (blank excludes opt-in media-gpl wheels)"
         required: false
         default: ""
         type: string
@@ -120,7 +120,14 @@ jobs:
           set -e
           mkdir -p dist
           find dl -type f \( -name "*.whl" -o -name "*.tar.gz" \) -exec mv {} dist/ \;
-          if [ -n "$PACKAGES" ]; then
+          if [ -z "$PACKAGES" ]; then
+            # Publishing GPL wheels requires an explicit package selection.
+            if compgen -G 'dist/pyfreerdpnative*_media_gpl-*.whl' >/dev/null; then
+              rm -f dist/pyfreerdpnative_media_gpl-*.whl dist/pyfreerdpnative_minimal_media_gpl-*.whl
+              compgen -G 'dist/*.whl' >/dev/null || {
+                echo "::error::Select a media-gpl package explicitly for this run"; exit 1; }
+            fi
+          else
             keep=$(echo "$PACKAGES" | tr ',' '\n' | sed 's/-/_/g; s/ //g')
             for f in dist/*; do
               name=$(basename "$f" | sed -E 's/^([A-Za-z0-9_]+)-[0-9].*/\1/')

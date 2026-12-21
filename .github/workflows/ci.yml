@@ -40,9 +40,9 @@ jobs:
         shell: bash
         run: |
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 46
+            python scripts/$s.py --require-version 47
           done
-          python scripts/package_wheels.py --require-version 4
+          python scripts/package_wheels.py --require-version 5
       - name: Py2-compatible syntax in the hand-written code
         run: python scripts/check_py2_syntax.py
       - name: Unit tests

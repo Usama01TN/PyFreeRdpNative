@@ -684,3 +684,128 @@ def test_ios_media_link_options(tmp_path, ffmpeg, openh264):
     assert ("-DCMAKE_C_STANDARD_LIBRARIES=-lc++" in opts) == openh264
     assert "avfoundation" in b.camera_backends(prefix, "iOS")
     assert ("movie" in b.camera_backends(prefix, "iOS")) == ffmpeg
+
+
+def test_x264_dependencies_are_opt_in(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(SCRIPTS)
+    import build_deps as d
+
+    tc = d.Toolchain("host", str(tmp_path), 1)
+    flags = {"--enable-gpl", "--enable-libx264", "--enable-encoder=libx264"}
+    for openh264 in (True, False):
+        assert flags.isdisjoint(tc.ffmpeg_configure_flags(openh264))
+        opts = tc.ffmpeg_configure_flags(openh264, with_x264=True)
+        assert flags <= set(opts)
+        assert opts.index("--enable-encoder=libx264") > opts.index("--disable-everything")
+        assert ("--enable-libopenh264" in opts) == openh264
+    for edition, features in d.EDITION_VCPKG_FEATURES.items():
+        assert ("x264" in features) == (edition == "media-gpl")
+    with open(os.path.join(SCRIPTS, "vcpkg.json")) as fh:
+        features = json.load(fh)["features"]
+    dep = features["x264"]["dependencies"][0]
+    assert dep["name"] == "ffmpeg" and set(dep["features"]) == {"gpl", "x264"}
+    label = d.label_for("host", edition="media-gpl")
+    d.write_manifest(str(tmp_path), label, ["x264"], "media-gpl")
+    assert "edition=media-gpl" in (tmp_path / "DEPS-MANIFEST.txt").read_text().splitlines()
+
+
+@pytest.mark.parametrize("target", ["Linux", "Windows", "Darwin", "Android", "iOS"])
+def test_x264_backend_selection(tmp_path, target):
+    b = _build_script()
+    prefix = _target_prefix(tmp_path, "libavcodec", "openh264")
+    flag = "-DPYFREERDP_MEDIA_GPL=ON"
+    assert flag not in b.media_options(prefix, target)
+    with pytest.raises(SystemExit, match="x264 dependency mismatch"):
+        b.check_gpl_edition("media-gpl", prefix, str(tmp_path))
+    (tmp_path / "lib" / "pkgconfig" / "x264.pc").touch()
+    opts = b.media_options(prefix, target)
+    assert {flag, "-DWITH_OPENH264=ON", "-DWITH_VIDEO_FFMPEG=ON"} <= set(opts)
+    with pytest.raises(SystemExit, match="x264 dependency mismatch"):
+        b.check_gpl_edition("media", prefix, str(tmp_path))
+    with pytest.raises(SystemExit, match="license"):
+        b.check_gpl_edition("media-gpl", prefix, str(tmp_path))
+
+
+def test_x264_mobile_toolchains(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(SCRIPTS)
+    import build_deps as d
+
+    monkeypatch.setenv("ANDROID_NDK_ROOT", str(tmp_path))
+    monkeypatch.setattr(d.platform, "system", lambda: "Linux")
+    for abi, triple in d.ANDROID_TRIPLES.items():
+        tc = d.Toolchain("android", str(tmp_path), 1, abi=abi)
+        flags = tc.x264_configure_flags()
+        assert "--host=" + triple in flags and "--enable-shared" in flags
+        assert "--extra-ldflags=-Wl,-z,max-page-size=16384" in flags
+    monkeypatch.setattr(d.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(d.subprocess, "check_output", lambda args: b"/sdk")
+    tc = d.Toolchain("ios", str(tmp_path), 1)
+    assert {"--enable-static", "--host=aarch64-apple-darwin"} <= set(tc.x264_configure_flags())
+    b = _build_script()
+    prefix = _target_prefix(tmp_path, "libavcodec", "x264", "openh264")
+    with pytest.raises(SystemExit, match="Missing iOS x264"):
+        b.ios_media_link_options(prefix, prefix, False)
+    (tmp_path / "lib" / "libx264.a").touch()
+    b.ios_media_link_options(prefix, prefix, False)
+    hook = (tmp_path / "pyfreerdpnative-ios-media.cmake").read_text()
+    assert "libx264.a" in hook and "_x264_*" in hook and "_ff_*" in hook
+    assert b.ios_media_link_options(prefix, prefix, True) == []
+
+
+def test_gpl_artifacts_cannot_replace_default_wheels(monkeypatch):
+    monkeypatch.syspath_prepend(SCRIPTS)
+    import package_wheels as w
+
+    assert w.package_name("full", "media") == "pyfreerdpnative"
+    assert w.package_name("minimal", "standard") == "pyfreerdpnative-minimal"
+    assert w.package_name("full", "media-gpl") == "pyfreerdpnative-media-gpl"
+    assert w.package_name("minimal", "media-gpl") == "pyfreerdpnative-minimal-media-gpl"
+    base = "freerdp-3.35.0-linux-x86_64-full-media"
+    gpl = base + "-gpl"
+    for suffix in ("", ".zip", ".tar.gz", "-static", "-win8.1-dynamic-v143"):
+        assert w.variant_of(base + suffix) == ("full", "media")
+        assert w.variant_of(gpl + suffix) == ("full", "media-gpl")
+    entries = [(base, "linux"), (gpl, "linux")]
+    assert w.choose_variants(entries, "full", "media", None) == {"linux": base}
+    assert w.choose_variants(entries, "full", "media-gpl", None) == {"linux": gpl}
+    assert not w.choose_variants(entries[1:], "full", "media", None)
+    assert not w.choose_variants(entries[:1], "full", "media-gpl", None)
+
+
+def test_gpl_wheel_licenses(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(SCRIPTS)
+    import package_wheels as w
+
+    info = tmp_path / "pyfreerdpnative-1.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text("Name: pyfreerdpnative\nLicense-Expression: Apache-2.0\n")
+    libs = tmp_path / "pyfreerdpnative" / "_libs"
+    libs.mkdir(parents=True)
+    for name in ("ffmpeg-COPYING.txt", "x264-COPYING.txt"):
+        (libs / name).write_text(name)
+    with pytest.raises(SystemExit, match="disagree"):
+        w.wheel_with_libs(None, str(libs), None, "linux_x86_64", str(tmp_path))
+    w.rename_package(str(tmp_path), "pyfreerdpnative-media-gpl")
+    info = tmp_path / "pyfreerdpnative_media_gpl-1.dist-info"
+    meta = (info / "METADATA").read_text()
+    assert "License-Expression: Apache-2.0 AND GPL-2.0-or-later" in meta
+    for name in ("ffmpeg-COPYING.txt", "x264-COPYING.txt"):
+        assert "License-File: " + name in meta
+        assert (info / "licenses" / name).read_text() == name
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="plan runs on an Ubuntu runner")
+def test_workflow_requires_explicit_x264_selection(tmp_path):
+    with open(os.path.join(ROOT, ".github", "workflows", "build-freerdp.yml")) as fh:
+        workflow = fh.read()
+    start = workflow.index('case "${EDITIONS}" in')
+    script = workflow[start:workflow.index("esac", start) + 4]
+    for choice in ("", "all", "media", "media-gpl"):
+        output = tmp_path / (choice or "default")
+        env = dict(os.environ, EDITIONS=choice, GITHUB_OUTPUT=str(output))
+        subprocess.check_call(["bash", "-ec", script], env=env)
+        editions = json.loads(output.read_text().split("=", 1)[1])
+        if choice in ("", "all"):
+            assert editions == ["standard", "ffmpeg", "openh264", "media"]
+        else:
+            assert editions == [choice]

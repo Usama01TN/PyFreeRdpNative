@@ -308,7 +308,7 @@ CHANNELS = {
 # .github/workflows/*.yml run `--require-version N` first so a stale copy of
 # this script fails in one second with a clear message instead of ten minutes
 # into a CMake configure with baffling errors.
-BUILD_SCRIPT_VERSION = 46
+BUILD_SCRIPT_VERSION = 47
 
 # ---------------------------------------------------------------------------
 # Build profiles
@@ -995,7 +995,7 @@ def dedupe_defines(opts):
     return out
 
 
-EDITIONS = ("standard", "ffmpeg", "openh264", "media")
+EDITIONS = ("standard", "ffmpeg", "openh264", "media", "media-gpl")
 
 
 def deps_has_cjson(deps_prefix):
@@ -1064,6 +1064,8 @@ def media_options(deps_prefix, host_os):
             opts.append("-DOPENH264_ROOT={0}".format(deps_prefix))
     else:
         opts.append("-DWITH_OPENH264=OFF")
+    if deps_has(deps_prefix, "x264"):
+        opts += ["-DWITH_VIDEO_FFMPEG=ON", "-DPYFREERDP_MEDIA_GPL=ON"]
     return opts
 
 
@@ -1172,7 +1174,7 @@ def cmake_options_for(profile, host_os, enable_channels=None,
 
     Flags here mirror upstream FreeRDP's documented switches (top-level
     CMakeLists.txt + cmake/ConfigOptions.cmake). We force-disable the
-    heavy media stack (FFmpeg, X264, OpenH264, GStreamer) by default to
+    heavy media stack (FFmpeg, OpenH264, GStreamer) by default to
     keep the build fast and reproducible; users who want H.264 server
     output can pass extra flags via PYFREERDP_EXTRA_CMAKE.
     """
@@ -1192,7 +1194,6 @@ def cmake_options_for(profile, host_os, enable_channels=None,
         # cairo isn't installed - then there's no scaling at all).
         "-DWITH_SWSCALE=OFF",
         "-DWITH_CAIRO=ON",
-        "-DWITH_X264=OFF",
         "-DWITH_OPENH264=OFF",
         "-DWITH_GSTREAMER_1_0=OFF",
         "-DWITH_PULSE=OFF",
@@ -1718,6 +1719,45 @@ endif()
     print("[patch] qt-aad-helper: Qt location scoped to its directory; optional")
 
 
+def _patch_x264_encoder(src):
+    """Select libx264 for software H.264 compression in the opt-in edition."""
+    # 3.35 probes native codecs / OpenH264 before FFmpeg. Merely linking
+    # x264 into avcodec would leave it unused by the RDP compressor.
+    # Keep the changes inert if this checkout is reused for another edition.
+    marker = "PYFREERDP_MEDIA_GPL"
+    changes = [
+        ("CMakeLists.txt", "add_library(freerdp-codecs OBJECT ${CODEC_SRCS})",
+         """if(PYFREERDP_MEDIA_GPL)
+  target_compile_definitions(freerdp-codecs PRIVATE PYFREERDP_MEDIA_GPL)
+endif()"""),
+        ("h264.c", "const H264_CONTEXT_SUBSYSTEM* subsystem = subSystems[i];",
+         """#ifdef PYFREERDP_MEDIA_GPL
+        if (h264->Compressor && !h264->hevc && !h264->hevc444 && !h264->hwAccel &&
+            subsystem && (subsystem != &g_Subsystem_libavcodec))
+            continue;
+#endif"""),
+        ("h264_ffmpeg.c", "sys->codecEncoder = avcodec_find_encoder(codecId);",
+         """#ifdef PYFREERDP_MEDIA_GPL
+            if (codecId == AV_CODEC_ID_H264)
+                sys->codecEncoder = avcodec_find_encoder_by_name("libx264");
+            else
+#endif
+                sys->codecEncoder = avcodec_find_encoder(codecId);"""),
+    ]
+    for filename, anchor, block in changes:
+        path = os.path.join(src, "libfreerdp", "codec", filename)
+        with open(path) as fh:
+            text = fh.read()
+        if marker in text:
+            continue
+        if text.count(anchor) != 1:
+            raise SystemExit("Cannot select the media-gpl encoder in " + path)
+        if filename != "h264_ffmpeg.c":
+            block = anchor + "\n" + block
+        with open(path, "w") as fh:
+            fh.write(text.replace(anchor, block, 1))
+
+
 def _patch_shadow_dpi(src):
     """Resolve the optional Win10 function with its correct 32-bit calling convention."""
     path = os.path.join(src, "server", "shadow", "Win", "win_shadow.c")
@@ -2122,6 +2162,8 @@ def verify_media_cache(build_dir, deps_prefix=None):
     problems = []
     want_ff = deps_has_ffmpeg(deps_prefix)
     want_oh = deps_has_openh264(deps_prefix)
+    if deps_has(deps_prefix, "x264") and not (on("PYFREERDP_MEDIA_GPL") and on("WITH_VIDEO_FFMPEG")):
+        problems.append("media-gpl requires the FFmpeg video backend")
     for k in ("WITH_FFMPEG", "WITH_DSP_FFMPEG", "WITH_SWSCALE"):
         if on(k) != want_ff:
             problems.append("{0}={1} (expected {2})".format(
@@ -3473,6 +3515,14 @@ def ios_media_link_options(build_dir, deps_prefix, ios_static):
         # references to another dylib instead of extracting its local copy
         # from libavcodec.a. Leave the public av* and sw* APIs alone.
         lines.append('add_link_options("LINKER:-unexported_symbol,_ff_*")')
+        if deps_has(deps_prefix, "x264"):
+            # FreeRDP's FindFFmpeg omits the static archive's private
+            # dependencies. Link x264 into the iOS dylibs explicitly.
+            archive = os.path.join(deps_prefix, "lib", "libx264.a")
+            if not os.path.isfile(archive):
+                raise SystemExit("Missing iOS x264 archive: " + archive)
+            lines.append('link_libraries("{0}")'.format(archive))
+            lines.append('add_link_options("LINKER:-unexported_symbol,_x264_*")')
     if deps_has_openh264(deps_prefix):
         # OpenH264 is C++ but FreeRDP links with the C driver. Preserve both
         # ways of supplying libc++ even when FFmpeg is also enabled.
@@ -3655,6 +3705,34 @@ def build_ios(src, jobs, profile, enable_channels=None,
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
+
+def check_gpl_edition(edition, prefix, out):
+    """Keep the opt-in dependency prefix and staged binaries separate."""
+    gpl = edition == "media-gpl"
+    if gpl != deps_has(prefix, "x264"):
+        raise SystemExit("x264 dependency mismatch. Use build_deps.py --edition " + edition)
+    if gpl:
+        for name in ("x264", "ffmpeg"):
+            if not os.path.isfile(os.path.join(prefix, "share", "media-gpl", name + "-COPYING.txt")):
+                raise SystemExit("Missing media-gpl license for " + name)
+    if os.path.isdir(out):
+        staged = os.listdir(out)
+        has_gpl = any("x264" in f.lower() for f in staged)
+        if has_gpl != gpl and (has_gpl or any("freerdp3" in f for f in staged)):
+            raise SystemExit("Use a clean staging directory when switching media-gpl: " + out)
+
+
+def stage_gpl_files(prefix, out, host_os, ios_static=False):
+    """Check the dependency walk and ship the licenses alongside the binaries."""
+    if host_os != "iOS" or ios_static:
+        ext = {"Linux": ".so", "Android": ".so", "Windows": ".dll",
+               "Darwin": ".dylib", "iOS": ".a"}[host_os]
+        if not any("x264" in fn.lower() and ext in fn.lower() for fn in os.listdir(out)):
+            raise SystemExit("media-gpl is missing the staged x264 library in " + out)
+    for name in ("x264", "ffmpeg"):
+        shutil.copy2(os.path.join(prefix, "share", "media-gpl", name + "-COPYING.txt"), out)
+    shutil.copy2(os.path.join(prefix, "DEPS-MANIFEST.txt"), out)
+
 
 def resolve_deps_prefix(args):
     if not args.deps_prefix:
@@ -4103,7 +4181,7 @@ def main():
                    help="Media stack: standard (built-in codecs only), ffmpeg "
                         "(FFmpeg: H.264/MJPEG decode, AAC/Opus, swscale; no "
                         "H.264 encoder), openh264 (OpenH264 encode+decode), "
-                        "media (both). Selects build/deps/<label>-<edition> "
+                        "media (both), media-gpl (both plus x264). Selects build/deps/<label>-<edition> "
                         "for --deps-prefix auto. Default: media for the full "
                         "profile, standard for the others.")
     p.add_argument("--with-webview", dest="webview", action="store_true",
@@ -4191,6 +4269,12 @@ def main():
     host_os = {"host": platform.system(), "android": "Android",
                "ios": "iOS", "android-apk": "Android",
                "ios-app": "iOS"}[args.target]
+    if args.edition == "media-gpl" and (app_target or args.no_deps):
+        p.error("media-gpl requires a native library build with dependencies")
+    if args.edition == "media-gpl" and host_os == "Windows" and args.win_crt == "static":
+        p.error("media-gpl requires the dynamic Windows CRT and shared codec DLLs")
+    if args.edition == "media-gpl" and args.target == "ios" and args.ios_platform != "OS64":
+        p.error("media-gpl supports iOS arm64 devices only")
     if app_target:
         # The mobile apps are self-contained super-builds: they compile
         # FreeRDP and every dependency themselves, so channel/edition/deps
@@ -4238,10 +4322,16 @@ def main():
             "edition '{0}' needs a dependency prefix. Run "
             "scripts/build_deps.py --edition {0} first (or use "
             "--edition standard).".format(args.edition))
+    stage_dir = os.path.join(package_root(), "pyfreerdpnative", "_libs")
+    if args.target in ("android", "ios"):
+        stage_dir = os.path.join(stage_dir, args.target,
+                                 args.abi if args.target == "android" else args.ios_platform)
+    if not args.list_channels:
+        check_gpl_edition(args.edition, deps_prefix, stage_dir)
     if deps_prefix and args.edition != "standard":
         have_ff, have_oh = deps_has_ffmpeg(deps_prefix), deps_has_openh264(deps_prefix)
-        want_ff = args.edition in ("ffmpeg", "media")
-        want_oh = args.edition in ("openh264", "media")
+        want_ff = args.edition in ("ffmpeg", "media", "media-gpl")
+        want_oh = args.edition in ("openh264", "media", "media-gpl")
         if have_ff != want_ff or have_oh != want_oh:
             raise SystemExit(
                 "deps prefix {0} does not match edition {1} (has ffmpeg={2}, "
@@ -4267,6 +4357,9 @@ def main():
     src = resolve_source(args)
     if src is None:
         return 2
+
+    if args.edition == "media-gpl":
+        _patch_x264_encoder(src)
 
     if args.target == "host":
         print_linux_dep_hint(args.profile, args.enable_channel)
@@ -4325,6 +4418,8 @@ def main():
             verify_loadable(out, args.profile, arch=args.arch)
             if deps_media_available(deps_prefix):
                 verify_media_linked(out, deps_prefix)
+        if args.edition == "media-gpl":
+            stage_gpl_files(deps_prefix, out, host_os)
         print("\nDone. Library installed under {0}.".format(out))
         return 0
 
@@ -4334,6 +4429,8 @@ def main():
                       disable_channels=args.disable_channel,
                       channels_enabled=channels_enabled,
                       deps_prefix=deps_prefix)
+        if args.edition == "media-gpl":
+            stage_gpl_files(deps_prefix, stage_dir, host_os)
         return 0
 
     if args.target == "ios":
@@ -4343,6 +4440,8 @@ def main():
                   channels_enabled=channels_enabled,
                   ios_platform=args.ios_platform, deps_prefix=deps_prefix,
                   ios_static=args.ios_static)
+        if args.edition == "media-gpl":
+            stage_gpl_files(deps_prefix, stage_dir, host_os, args.ios_static)
         return 0
 
     return 1

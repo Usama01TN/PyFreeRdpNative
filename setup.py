@@ -10,6 +10,15 @@ per platform by adding the matching _libs and re-tagging.
     python scripts/package_wheels.py artifacts/ -o dist/ --all-variants
 Style: Py2-compatible syntax; runs on Python 3.
 """
+import glob
+import sys
+
 from setuptools import setup
+
+# A raw setuptools build would otherwise publish the local x264 binaries
+# under the ordinary distribution name and license.
+if ("sdist" in sys.argv or "bdist_wheel" in sys.argv) and glob.glob(
+        "pyfreerdpnative/_libs/**/*x264*", recursive=True):
+    raise SystemExit("Use scripts/package_wheels.py --edition media-gpl for an x264 build.")
 
 setup()
