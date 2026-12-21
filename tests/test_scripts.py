@@ -659,3 +659,28 @@ def test_vcpkg_stops_retrying_after_success(monkeypatch):
     monkeypatch.setattr(deps, "_vcpkg_attempt", lambda cmd, env: next(attempts))
     deps.run_vcpkg_install(["vcpkg", "install"], {})
     assert slept == [10]
+
+
+@pytest.mark.parametrize("ffmpeg,openh264", [(False, False), (False, True),
+                                             (True, False), (True, True)])
+def test_ios_media_link_options(tmp_path, ffmpeg, openh264):
+    """The FFmpeg and OpenH264 link settings must coexist in the media edition."""
+    b = _build_script()
+    modules = ["libavcodec", "libavformat", "libavutil", "libswscale"] if ffmpeg else []
+    if openh264:
+        modules.append("openh264")
+    prefix = _target_prefix(tmp_path, *modules)
+    assert b.ios_media_link_options(str(tmp_path), prefix, ios_static=True) == []
+    opts = b.ios_media_link_options(str(tmp_path), prefix, ios_static=False)
+    if not modules:
+        assert opts == []
+        return
+    hooks = [opt.split("=", 1)[1] for opt in opts if opt.startswith("-DCMAKE_PROJECT_INCLUDE=")]
+    assert len(hooks) == 1
+    with open(hooks[0]) as fh:
+        hook = fh.read()
+    assert ('add_link_options("LINKER:-unexported_symbol,_ff_*")' in hook) == ffmpeg
+    assert ("link_libraries(c++)" in hook) == openh264
+    assert ("-DCMAKE_C_STANDARD_LIBRARIES=-lc++" in opts) == openh264
+    assert "avfoundation" in b.camera_backends(prefix, "iOS")
+    assert ("movie" in b.camera_backends(prefix, "iOS")) == ffmpeg

@@ -172,7 +172,7 @@ FFMPEG_COMPONENTS = {
 # ---------------------------------------------------------------------------
 
 # Must match BUILD_SCRIPT_VERSION in build_freerdp.py (workflow handshake).
-BUILD_SCRIPT_VERSION = 45
+BUILD_SCRIPT_VERSION = 46
 
 
 def log(msg):
