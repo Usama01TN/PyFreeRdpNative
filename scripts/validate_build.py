@@ -56,7 +56,7 @@ SYS = platform.system()
 EXT = {"Windows": ".dll", "Darwin": ".dylib"}.get(SYS, ".so")
 
 # Must match BUILD_SCRIPT_VERSION in build_freerdp.py (workflow handshake).
-BUILD_SCRIPT_VERSION = 43
+BUILD_SCRIPT_VERSION = 44
 
 
 RESULTS = []
@@ -187,7 +187,8 @@ SERVER_CHANNEL_SYMS = ["cliprdr_server_context_new", "rdpsnd_server_context_new"
                        "rdpei_server_context_new", "drdynvc_server_context_new",
                        "rdpdr_server_context_new", "echo_server_context_new",
                        "encomsp_server_context_new", "remdesk_server_context_new",
-                       "ainput_server_context_new", "location_server_context_new"]
+                       "ainput_server_context_new", "location_server_context_new",
+                       "mouse_cursor_server_context_new", "camera_device_server_context_new"]
 
 # name -> FREERDP_ADDIN_CHANNEL_* flags used to resolve it from the client's
 # static addin table (include/freerdp/addin.h).
@@ -201,7 +202,8 @@ CLIENT_CHANNELS = {
     "rdpgfx": ADDIN_DYNAMIC, "disp": ADDIN_DYNAMIC, "audin": ADDIN_DYNAMIC,
     "rdpei": ADDIN_DYNAMIC, "echo": ADDIN_DYNAMIC, "ainput": ADDIN_DYNAMIC,
     "location": ADDIN_DYNAMIC, "video": ADDIN_DYNAMIC, "geometry": ADDIN_DYNAMIC,
-    "drive": ADDIN_DEVICE, "smartcard": ADDIN_DEVICE,
+    "drive": ADDIN_DEVICE, "smartcard": ADDIN_DEVICE, "printer": ADDIN_DEVICE,
+    "rdpeci": ADDIN_DYNAMIC, "rdpemsc": ADDIN_DYNAMIC,
 }
 CLIENT_CHANNELS_FULL_ONLY = {"urbdrc": ADDIN_DYNAMIC}
 
@@ -218,7 +220,7 @@ def load_all(paths):
     return libs
 
 
-def check_channels(paths, media=False):
+def check_channels(paths, media=False, edition="standard", require_modules=False):
     libs = load_all(paths)
     srv = libs.get("freerdp-server3")
     cli = libs.get("freerdp-client3")
@@ -245,16 +247,68 @@ def check_channels(paths, media=False):
         want = dict(CLIENT_CHANNELS)
         if media:
             want.update(CLIENT_CHANNELS_FULL_ONLY)
-        if SYS != "Linux":
-            pass  # serial/parallel are Linux-only and not in the list anyway
+        if SYS != "Windows":
+            want["rdaccess"] = ADDIN_DYNAMIC
+        subsystems = [("printer", "win" if SYS == "Windows" else "cups")]
+        if SYS == "Darwin":
+            subsystems.append(("rdpecam", "avfoundation"))
+        if SYS == "Linux" and require_modules:
+            subsystems += [("rdpecam", "v4l"), ("audin", "oss"), ("rdpsnd", "oss")]
+        if edition in ("ffmpeg", "media"):
+            subsystems.append(("rdpecam", "movie"))
+        if any(n == "rdpecam" for n, sub in subsystems):
+            want["rdpecam"] = ADDIN_DYNAMIC
         missing = [n for n, flags in sorted(want.items())
                    if not fn(n.encode(), None, None, flags)]
+        for name, sub in subsystems:
+            if not fn(name.encode(), sub.encode(), None, want[name]):
+                missing.append(name + "/" + sub)
         if missing:
             fail("channels.client", "not in static addin table: {0}".format(missing))
         else:
             ok("channels.client", "{0} client channels resolve from the static "
                                   "addin table".format(len(want)))
+        if not missing:
+            ok("channels.backends", ", ".join(name + "/" + sub for name, sub in subsystems))
     return libs
+
+
+def check_modules(libs, paths):
+    """Check the packaged dependencies, including modules loaded through dlopen."""
+    files = os.listdir(libs)
+    if SYS == "Linux":
+        expected = ["libkrb5.so.", "liburiparser.so.", "libsso-mib.so.", "libcups.so.",
+                    "libpcsclite.so.1", "opensc-pkcs11.so", "libusb-1.0.so."]
+    elif SYS == "Darwin":
+        expected = ["libkrb5.", "liburiparser.", "opensc-pkcs11.so"]
+    else:
+        expected = ["uriparser", "liburiparser"]
+        if any(f.lower().startswith(tuple(expected)) and f.endswith(".dll") for f in files):
+            ok("modules", "uriparser DLL")
+        else:
+            fail("modules", "missing uriparser DLL")
+        return
+    missing = [stem for stem in expected if not any(f.startswith(stem) for f in files)]
+    if missing:
+        fail("modules", "not staged: {0}".format(missing))
+        return
+    try:
+        module = ctypes.CDLL(os.path.join(libs, "opensc-pkcs11.so"))
+        _ = module.C_GetFunctionList
+        if SYS == "Linux":
+            pcsc = ctypes.CDLL(os.path.join(libs, "libpcsclite.so.1"))
+            _ = pcsc.SCardEstablishContext
+        imports = [os.path.basename(d) for path in paths.values() for d in dyn_deps(path)]
+        linked = ["liburiparser.", "libkrb5."]
+        if SYS == "Linux":
+            linked += ["libsso-mib.", "libcups."]
+        missing = [stem for stem in linked if not any(name.startswith(stem) for name in imports)]
+        if missing:
+            fail("modules", "not linked: {0}".format(missing))
+        else:
+            ok("modules", "Kerberos, URI, printing and smart-card libraries staged")
+    except (OSError, AttributeError) as exc:
+        fail("modules", str(exc))
 
 
 # ---------------------------------------------------------------------------
@@ -466,7 +520,9 @@ def check_media(libs, paths, edition="media"):
         return
     unsupported = []
     for name, (tag, ch, rate, bits) in DSP_FORMATS.items():
-        f = AUDIO_FORMAT(tag, ch, rate, 0, 0, bits, 0, None)
+        # 3.35 validates nBlockAlign before checking any codec.
+        align = ch * bits // 8 if tag == 1 else 1
+        f = AUDIO_FORMAT(tag, ch, rate, rate * align if tag == 1 else 0, align, bits, 0, None)
         if not lib.freerdp_dsp_supports_format(ctypes.byref(f), 0):
             unsupported.append(name)
     if unsupported:
@@ -968,17 +1024,18 @@ def check_executables(bins, libs, tmp):
 # loopback: sample server + X11 client
 # ---------------------------------------------------------------------------
 
-def check_loopback(bins, libs, tmp):
+def check_loopback(bins, libs, tmp, headless=False, movie=None):
     if SYS != "Linux":
         skip("loopback", "only implemented for Linux (xvfb + xfreerdp)")
         return
     server = find_exe(bins, "sfreerdp-server")
-    client = find_exe(bins, "xfreerdp")
+    client_name = "sfreerdp" if headless else "xfreerdp"
+    client = find_exe(bins, client_name)
     makecert = find_exe(bins, "winpr-makecert")
     if not (server and client and makecert):
-        fail("loopback", "need sfreerdp-server, xfreerdp and winpr-makecert staged")
+        fail("loopback", "need sfreerdp-server, {0} and winpr-makecert staged".format(client_name))
         return
-    if not shutil.which("xvfb-run"):
+    if not headless and not shutil.which("xvfb-run"):
         fail("loopback", "xvfb-run not installed (apt-get install xvfb)")
         return
     env = exe_env(libs)
@@ -1007,10 +1064,12 @@ def check_loopback(bins, libs, tmp):
             srv_log.seek(0)
             fail("loopback", "server exited early: {0}".format(srv_log.read()[-600:]))
             return
-        cli_cmd = ["xvfb-run", "-a", "-s", "-screen 0 1024x768x24", client,
-                   "/v:127.0.0.1:{0}".format(port), "/cert:ignore", "/sec:tls",
-                   "/u:test", "/p:test", "/size:640x480", "/sound", "+clipboard",
-                   "/log-level:INFO"]
+        cli_cmd = [] if headless else ["xvfb-run", "-a", "-s", "-screen 0 1024x768x24"]
+        cli_cmd += [client, "/v:127.0.0.1:{0}".format(port), "/cert:ignore", "/sec:tls",
+                    "/u:test", "/p:test", "/size:640x480", "+clipboard", "/dvc:rdaccess",
+                    "/sound:sys:fake" if headless else "/sound", "/log-level:INFO"]
+        if movie:
+            cli_cmd.append("/dvc:rdpecam,sys:movie,file:" + movie)
         rc, cli_out = run(cli_cmd, env=env, timeout=12)  # killed by timeout
         time.sleep(1)
         srv_log.flush()
@@ -1029,6 +1088,10 @@ def check_loopback(bins, libs, tmp):
     dvcs = sorted(set(l.split("Loading Dynamic Virtual Channel ")[1].split()[0]
                       for l in cli_out.splitlines()
                       if "Loading Dynamic Virtual Channel " in l))
+    if movie and ("rdpecam" not in dvcs or "Loaded movie HAL for ecam" not in cli_out):
+        fail("camera.movie", "rdpecam did not load the generated video: " + cli_out[-1000:])
+    elif movie:
+        ok("camera.movie", "rdpecam opened the generated H.264 test video")
     if missing:
         fail("loopback", "server log lacks {0}\n--- server ---\n{1}\n--- client ---\n"
                          "{2}".format(missing, s_out[-1500:], cli_out[-1500:]))
@@ -1047,6 +1110,8 @@ def main():
                    help="executables dir (default: <libs>/../_bin and <libs>)")
     p.add_argument("--profile", default="full",
                    choices=("full", "minimal", "client-only", "server-only"))
+    p.add_argument("--require-modules", action="store_true",
+                   help="verify the native dependencies and backends of desktop CI builds")
     p.add_argument("--media", action="store_true",
                    help="require the media integration of --edition")
     p.add_argument("--edition", choices=("standard", "ffmpeg", "openh264", "media"),
@@ -1054,6 +1119,8 @@ def main():
                    help="which media stack the package was built with")
     p.add_argument("--executables", action="store_true")
     p.add_argument("--loopback", action="store_true")
+    p.add_argument("--headless", action="store_true",
+                   help="use sfreerdp instead of X11 and Xvfb for --loopback")
     p.add_argument("--no-usb", action="store_true",
                    help="skip libusb runtime probing (containers without USB)")
     p.add_argument("--require-version", type=int, metavar="N",
@@ -1061,8 +1128,7 @@ def main():
     p.add_argument("--kerberos", choices=("on", "off", "auto"), default="auto",
                    help="on: require a live krb5 backend (Linux default, "
                         "Windows native SSPI); off: require it compiled out; "
-                        "auto: Linux/Windows -> on, macOS -> off (unless "
-                        "PYFREERDP_KRB5=1).")
+                        "auto: Linux/Windows or bundled Homebrew krb5 -> on.")
     args = p.parse_args()
     if args.require_version is not None:
         if args.require_version != BUILD_SCRIPT_VERSION:
@@ -1088,10 +1154,14 @@ def main():
         want.append("freerdp-server3")
     paths = check_libs(libs, want)
     if paths:
-        check_channels(paths, media=args.media)
+        check_channels(paths, media=args.media, edition=args.edition if args.media else "standard",
+                       require_modules=args.require_modules)
+        if args.require_modules and "freerdp-client3" in paths:
+            check_modules(libs, paths)
         if args.kerberos == "auto":
             expect = (True if SYS in ("Linux", "Windows")
-                      else os.environ.get("PYFREERDP_KRB5") == "1")
+                      else os.environ.get("PYFREERDP_KRB5") == "1"
+                      or bool(glob.glob(os.path.join(libs, "libkrb5.*dylib"))))
         else:
             expect = args.kerberos == "on"
         check_kerberos(paths, expect)
@@ -1111,7 +1181,7 @@ def main():
     if args.executables:
         check_executables(bins, libs, tmp)
     if args.loopback:
-        check_loopback(bins, libs, tmp)
+        check_loopback(bins, libs, tmp, headless=args.headless, movie=h264)
 
     failed = [r for r in RESULTS if not r[1]]
     print("\n[validate] {0} passed, {1} failed".format(

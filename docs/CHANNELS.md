@@ -26,6 +26,23 @@ for name, flags in (("cliprdr", STATIC | ENTRYEX), ("rdpgfx", DYNAMIC), ("drive"
 
 Server-side channels are plain functions: `api.has("cliprdr_server_context_new")`.
 
+## Channels added to the default client set in 3.35.0
+
+The build selects the available client implementations. An application still
+chooses which channels to request when it connects.
+
+| Addin | Purpose | Availability |
+|---|---|---|
+| `rdpeci` | Core Input, named `Microsoft::Windows::RDS::CoreInput` on the wire | All client platforms. The build CLI accepts `rdeci` as an alias. |
+| `rdpemsc` | Mouse cursor shape updates | Client and server builds |
+| `rdaccess` | NVDA speech and braille relay | Unix socket platforms. A compatible local relay must be running for speech or braille output. |
+| `rdpecam` | Camera redirection | Server builds and clients with a [capture or movie backend](../scripts/BUILD.md#channels) |
+
+Use the short addin name with `DYNAMIC` in the resolver above. For example,
+`/dvc:rdpecam,sys:movie,file:/path/to/test.h264` selects a video file on
+clients built with the FFmpeg movie backend. Request `/dvc:rdaccess` to
+connect the accessibility relay. Device and relay access are runtime choices.
+
 ## Client-side channel contexts
 
 Each client channel has a header under `freerdp/client/` and a context struct

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
-Build the media / USB dependencies FreeRDP needs, per platform, into one
+Build the native dependencies FreeRDP needs, per platform, into one
 prefix that scripts/build_freerdp.py then consumes with --deps-prefix.
 
 Components (all pinned, all verified by SHA-256):
 
+    uriparser 1.0.x   WinPR URI support on Linux, Android and iOS.
+    sso-mib   0.6.x   Linux Microsoft identity broker client.
     libusb    1.0.x   USB redirection (channel urbdrc) and the V4L camera
                       backend (channel rdpecam).
     OpenH264  2.x     FreeRDP's H.264 encoder/decoder (WITH_OPENH264) and
@@ -15,7 +17,7 @@ Components (all pinned, all verified by SHA-256):
 
 Editions (--edition) decide which components are built:
 
-    standard   nothing - FreeRDP with its built-in codecs only
+    standard   base dependencies and built-in codecs only
     ffmpeg     FFmpeg (LGPL, no external encoders) + libusb
                -> H.264/MJPEG decode, AAC/Opus DSP, swscale; no H.264 encoder
     openh264   OpenH264 + libusb
@@ -70,6 +72,18 @@ except ImportError:  # Py2
 # ---------------------------------------------------------------------------
 
 SOURCES = {
+    # FreeRDP 3.35.0, packaging/flatpak/modules/{uriparser,sso-mib}.json
+    "uriparser": {
+        "version": "1.0.3",
+        "url": "https://github.com/uriparser/uriparser/releases/download/"
+               "uriparser-{version}/uriparser-{version}.tar.xz",
+        "dirname": "uriparser-{version}",
+    },
+    "sso-mib": {
+        "version": "0.6.0",
+        "url": "https://github.com/siemens/sso-mib/archive/refs/tags/v{version}.tar.gz",
+        "dirname": "sso-mib-{version}",
+    },
     "libusb": {
         "version": "1.0.30",
         # Release tarball (has ./configure; the git tag needs autogen).
@@ -103,6 +117,8 @@ SOURCES = {
 # set PYFREERDP_DEPS_SKIP_HASH=1 to bypass when bumping versions, then run
 # with --print-hashes and paste the new values here.
 KNOWN_HASHES = {
+    "uriparser-1.0.3": "a327e438e238d6c9093f1845acc44dec20d4264639a3de1f3caf0927bd852e3b",
+    "sso-mib-0.6.0": "95c7072b5adaf40575a25e41d0e6a96e23580df624715cfc2a910c0832e07eb6",
     "cjson-1.7.18": "3aa806844a03442c00769b83e99970be70fbef03735ff898f4811dd03b9f5ee5",
     "libusb-1.0.30": "fea36f34f9156400209595e300840767ab1a385ede1dc7ee893015aea9c6dbaf",
     "openh264-2.6.0": "558544ad358283a7ab2930d69a9ceddf913f4a51ee9bf1bfb9e377322af81a69",
@@ -154,7 +170,7 @@ FFMPEG_COMPONENTS = {
 # ---------------------------------------------------------------------------
 
 # Must match BUILD_SCRIPT_VERSION in build_freerdp.py (workflow handshake).
-BUILD_SCRIPT_VERSION = 43
+BUILD_SCRIPT_VERSION = 44
 
 
 def log(msg):
@@ -320,6 +336,8 @@ class Toolchain(object):
                if self.env.get("PKG_CONFIG_PATH") else []))
         # For cross builds pkg-config must not fall back to host .pc files.
         if target in ("android", "ios"):
+            self.env["PKG_CONFIG_PATH"] = os.pathsep.join(
+                os.path.join(prefix, sub, "pkgconfig") for sub in ("lib", "lib64"))
             self.env["PKG_CONFIG_LIBDIR"] = self.env["PKG_CONFIG_PATH"]
             self.env["PKG_CONFIG_SYSROOT_DIR"] = ""
         # Shared third-party libraries everywhere but iOS (an app bundle may
@@ -679,29 +697,34 @@ def fix_static_cxx_pc(tc, pc_path):
     print("[deps] openh264.pc: added {0} for static linking".format(runtime))
 
 
-def build_cjson(tc, work):
-    """
-    Cross-build cJSON with CMake. Installs cJSONConfig.cmake + libcjson.pc,
-    which is what FreeRDP's detect_package(cJSON ...) looks for. Static on
-    the mobile targets (see Toolchain.shared), shared elsewhere.
-    """
-    src = fetch_source("cjson", work)
+def build_sso_mib(tc, work):
+    """Linux client library for the Microsoft identity broker on the session bus."""
+    require_tools(["meson", "ninja", "gdbus-codegen"])
+    src = fetch_source("sso-mib", work)
+    build = os.path.join(src, "build")
+    run(["meson", "setup", build, src, "--prefix", tc.prefix, "--libdir", "lib",
+         "--buildtype=release", "-Ddefault_library=shared", "-Ddocumentation=false",
+         "-Dexamples=false", "-Dpkgconfig.relocatable=true"], env=tc.env)
+    run(["ninja", "-C", build, "-j", str(tc.jobs), "install"], env=tc.env)
+
+
+def build_cmake_dep(tc, work, name):
+    """Use the same target toolchain for cJSON and uriparser as for FreeRDP."""
+    src = fetch_source(name, work)
     build = os.path.join(src, "build-{0}".format(tc.target))
-    if os.path.isdir(build):
-        shutil.rmtree(build)
     cfg = ["cmake", "-S", src, "-B", build,
            "-DCMAKE_BUILD_TYPE=Release",
            "-DCMAKE_INSTALL_PREFIX={0}".format(tc.prefix),
-           # cJSON still declares cmake_minimum_required(VERSION 3.0) (true
-           # as of 1.7.19); CMake 4 refuses anything below 3.5. This is the
-           # escape hatch CMake itself suggests, and it is ignored by older
-           # CMake versions.
-           "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
+           "-DCMAKE_INSTALL_LIBDIR=lib",
+           "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",  # cJSON and CMake 4
            "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
-           "-DENABLE_CJSON_TEST=OFF",
-           "-DENABLE_CJSON_UTILS=OFF",
-           "-DBUILD_SHARED_AND_STATIC_LIBS=OFF",
            "-DBUILD_SHARED_LIBS={0}".format("ON" if tc.shared else "OFF")]
+    if name == "cjson":
+        cfg += ["-DENABLE_CJSON_TEST=OFF", "-DENABLE_CJSON_UTILS=OFF",
+                "-DBUILD_SHARED_AND_STATIC_LIBS=OFF"]
+    else:
+        cfg += ["-DURIPARSER_BUILD_DOCS=OFF", "-DURIPARSER_BUILD_TESTS=OFF",
+                "-DURIPARSER_BUILD_TOOLS=OFF"]
     if tc.target == "android":
         cfg += ["-DCMAKE_TOOLCHAIN_FILE={0}".format(
                     os.path.join(tc.ndk, "build", "cmake",
@@ -894,6 +917,8 @@ def fix_prefix_rpaths(prefix, target):
     sysname = platform.system()
     libdir = os.path.join(prefix, "lib")
     bindir = os.path.join(prefix, "bin")
+    if not os.path.isdir(libdir):
+        return
     if sysname == "Linux":
         pe = _ensure_patchelf()
         n = 0
@@ -974,7 +999,7 @@ def main():
     p.add_argument("--prefix", help="install prefix (default build/deps/<label>)")
     p.add_argument("--work", help="download/extract dir (default: temp)")
     p.add_argument("--jobs", type=int, default=ncpu())
-    p.add_argument("--only", help="comma list of components: libusb,openh264,ffmpeg")
+    p.add_argument("--only", help="comma list of components: cjson,uriparser,sso-mib,libusb,openh264,ffmpeg")
     p.add_argument("--win-crt", default="dynamic",
                    choices=("dynamic", "static"),
                    help="Windows only: 'static' uses the <arch>-windows-static "
@@ -983,7 +1008,7 @@ def main():
     p.add_argument("--edition", choices=("standard", "ffmpeg", "openh264", "media"),
                    default="media",
                    help="standard: no media/USB deps (Windows: only "
-                        "OpenSSL/zlib/cJSON from vcpkg). ffmpeg: FFmpeg + "
+                        "OpenSSL/zlib/cJSON/uriparser from vcpkg). ffmpeg: FFmpeg + "
                         "libusb. openh264: OpenH264 + libusb. media "
                         "(default): FFmpeg with libopenh264 + OpenH264 + libusb.")
     p.add_argument("--profile", choices=("minimal", "full"), default="full",
@@ -1031,7 +1056,7 @@ def main():
         write_manifest(prefix, label, [])
         return 0
     cross = args.target in ("android", "ios")
-    if args.edition == "standard" and not cross:
+    if args.edition == "standard" and not cross and platform.system() == "Darwin":
         log("edition standard: no source dependencies to build on this "
             "platform (system OpenSSL is used); nothing to do")
         write_manifest(prefix, label, [])
@@ -1047,14 +1072,20 @@ def main():
     if cross:
         # winpr needs a JSON library (FreeRDP 3.31+) and must not find the
         # host's: build cJSON for the target in every edition.
-        wanted = wanted | {"cjson"}
+        wanted.update(("cjson", "uriparser"))
+    elif platform.system() == "Linux":
+        wanted.update(("uriparser", "sso-mib"))
     only = (set(args.only.split(",")) & wanted) if args.only else wanted
     tc = Toolchain(args.target, prefix, args.jobs, abi=args.abi,
                    api_level=args.api_level, ios_platform=args.ios_platform)
     built = []
-    if "cjson" in only:
-        build_cjson(tc, work)
-        built.append("cjson")
+    for name in ("cjson", "uriparser"):
+        if name in only:
+            build_cmake_dep(tc, work, name)
+            built.append(name)
+    if "sso-mib" in only:
+        build_sso_mib(tc, work)
+        built.append("sso-mib")
     # Order matters: FFmpeg links libopenh264 via pkg-config.
     if "libusb" in only:
         build_libusb(tc, work)

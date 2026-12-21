@@ -171,9 +171,7 @@ repair-wheel-command = """\
     auditwheel repair -w {dest_dir} {wheel}\
 """
 
-# Pass GITHUB_TOKEN through to the container so get_freerdp_version.sh
-# isn't rate-limited by GitHub's API.
-environment-pass = ["GITHUB_TOKEN", "PYFREERDP_FREERDP_REF"]
+environment-pass = ["PYFREERDP_FREERDP_REF"]
 
 # --- macOS-specific overrides ---------------------------------------------
 

@@ -4,6 +4,15 @@ Both platforms get libraries, bindings and wheels from `build-freerdp.yml`.
 What differs is how you get them onto a device: neither runs `pip install`
 the way a desktop does.
 
+## Camera redirection
+
+The client uses Camera2 on Android API 24+ and AVFoundation on iOS.
+Applications embedding the libraries need camera permission before starting
+capture. Declare `android.permission.CAMERA` and request it at runtime on
+Android. Include `NSCameraUsageDescription` in the iOS app's Info.plist and
+request video access. Select `--disable-channel rdpecam` to omit camera
+redirection. The FFmpeg editions can also use a video file as a camera.
+
 ## Android
 
 **Libraries:** `libfreerdp3.so` and friends for `arm64-v8a`, `armeabi-v7a`,
@@ -19,7 +28,7 @@ Cross-install from a desktop into the app's Python site-packages:
 ```bash
 pip install --platform android_24_arm64_v8a --only-binary :all: \
     --target app/src/main/python pyfreerdpnative \
-    --find-links https://github.com/Usama01TN/PyFreeRdpNative/releases/expanded_assets/freerdp-libs-3.33.1
+    --find-links https://github.com/Usama01TN/PyFreeRdpNative/releases/expanded_assets/freerdp-libs-3.35.0
 ```
 
 Then `load()` finds `pyfreerdpnative/_libs` inside the app and `dlopen`s from

@@ -1,7 +1,7 @@
 # Native build system
 
-> **FreeRDP 3.33.1.** The generated `pyfreerdpnative/` package is the
-> 3.33.1 one. The `bindings-up-to-date` job re-checks it on every push.
+> **FreeRDP 3.35.0.** The generated `pyfreerdpnative/` package is the
+> 3.35.0 one. The `bindings-up-to-date` job re-checks it on every push.
 
 
 > This document covers building the **FreeRDP libraries**. The Python side
@@ -16,8 +16,8 @@ from pinned sources:
 
 | Step | Script | Produces |
 |---|---|---|
-| 1 | `build_deps.py` | libusb 1.0.30, OpenH264 2.6.0, FFmpeg 7.1.5 → `build/deps/<label>/` |
-| 2 | `build_freerdp.py` | libfreerdp3 / -client3 / -server3 / winpr3 (+ shadow, proxy) with all channels, H.264, DSP audio, USB + camera redirection, and the executables → `pyfreerdpnative/_libs/`, `pyfreerdpnative/_bin/` |
+| 1 | `build_deps.py` | Target dependencies including uriparser, sso-mib, libusb, OpenH264 and FFmpeg → `build/deps/<label>/` |
+| 2 | `build_freerdp.py` | libfreerdp3 / -client3 / -server3 / winpr3 (+ shadow, proxy) with all channels, H.264, DSP audio, USB + camera redirection, and the executables → `pyfreerdpnative/_libs/` |
 | 3 | `validate_build.py` | pass/fail report: cold loads, channel symbols, live codec backends, FFmpeg/OpenH264 round trips, libusb, every executable, and a real RDP loopback session |
 
 Everything is driven by `.github/workflows/build-freerdp.yml` (all platforms,
@@ -93,7 +93,7 @@ opus, jpeg, png, webp, uriparser) from source, so they ignore
 ```bash
 # aFreeRDP APK  (needs a JDK and ANDROID_HOME; the NDK comes from the SDK
 # manager at the version client/Android/Studio/build.gradle asks for)
-python scripts/build_freerdp.py --target android-apk --ref 3.33.1
+python scripts/build_freerdp.py --target android-apk --ref 3.35.0
 #   -> build/android-apk/*.apk   (per-ABI splits + a universal APK)
 
 # iFreeRDP app  (macOS + Xcode)
@@ -125,19 +125,21 @@ Every platform x architecture is built in four editions, selected with
 `--edition` on both `build_deps.py` and `build_freerdp.py` (workflow input
 `editions: all|standard|ffmpeg|openh264|media`):
 
-| Edition | Third-party libs | H.264 | Audio DSP | Scaler | Camera (`rdpecam`) | USB (`urbdrc`) |
-|---|---|---|---|---|---|---|
-| `standard` | none | built-in only (no H.264) | built-in (PCM/ADPCM/G.711) | cairo | server side only | no |
-| `ffmpeg` | FFmpeg (LGPL) + libusb | **decode** only (FFmpeg has no LGPL H.264 encoder) | + AAC, Opus | swscale | client (Linux/V4L) + server | yes |
-| `openh264` | OpenH264 + libusb | encode + decode | built-in | cairo | server side only | yes |
-| `media` | FFmpeg (with libopenh264) + OpenH264 + libusb | encode + decode | + AAC, Opus | swscale | client (Linux/V4L) + server | yes |
+| Edition | Media dependencies | H.264 | Audio DSP | Camera client sources |
+|---|---|---|---|---|
+| `standard` | Platform libraries | Platform-specific | Built-in | Native |
+| `ffmpeg` | FFmpeg + libusb | FFmpeg decode | + AAC, Opus | Native + movie |
+| `openh264` | OpenH264 + libusb | Encode and decode | Built-in | Native |
+| `media` | FFmpeg with OpenH264 + libusb | Encode and decode | + AAC, Opus | Native + movie |
+
+See [Channels](#channels) for native sources and platform exceptions.
+USB device redirection requires libusb in the target prefix and is skipped on iOS.
+Linux standard builds can use the distro's libusb for V4L camera support.
 
 Dependency prefixes are per edition: `build/deps/<platform>-<edition>`. The
 validator adapts to the edition: for `ffmpeg` it expects an H.264 *decoder*
 context but no encoder and round-trips MJPEG + AAC; for `openh264` it encodes
-with `h264enc` and decodes with `h264dec`; for `media` it does both. All four
-were built and validated on Linux x86_64 (media 16/16, ffmpeg 13/13,
-openh264 12/12, standard 4/4).
+with `h264enc` and decodes with `h264dec`; for `media` it does both.
 
 Artifacts are named `freerdp-<ref>-<platform>-<profile>-<edition>`.
 
@@ -145,24 +147,20 @@ Artifacts are named `freerdp-<ref>-<platform>-<profile>-<edition>`.
 
 | | `minimal` | `full` |
 |---|---|---|
-| Purpose | what the Python wheel ships | everything FreeRDP can do on the platform |
-| Libraries | libwinpr3, libfreerdp3, libfreerdp-client3, libfreerdp-server3 (+ librdtk0) | those plus FFmpeg, OpenH264, libusb, shadow (Linux), proxy |
-| Channels | every channel with no external dependency (20 client / 17 server) | all of them, incl. `urbdrc` (USB) and `rdpecam` client (Linux camera) |
-| Media | none | H.264 encode/decode (OpenH264 + FFmpeg), AAC/Opus DSP, swscale |
-| Executables | none | platform client(s), `sfreerdp` (the sample client from `client/Sample`, on Windows built as a standalone project against the installed prefix), `sdl-freerdp` where SDL3 is available, `sfreerdp-server`, `freerdp-proxy`, `freerdp-shadow-cli` (Linux), `winpr-makecert`, `winpr-hash`, `ffmpeg`, `ffprobe`, `h264enc`, `h264dec` (not on Windows: vcpkg ships no tools), `listdevs` |
-| Build type | `MinSizeRel`, stripped, one SONAME file per library | `Release`, dev links kept |
-| Linux x86_64 size | **3.5 MB** | 28 MB `_libs` + 3.7 MB `_bin` |
-| Command | `build_freerdp.py --profile minimal --edition <e>` | `build_deps.py --edition <e>` then `build_freerdp.py --profile full --edition <e>` |
+| Purpose | Library package | Libraries, servers and desktop tools |
+| Libraries | WinPR, FreeRDP core, client, server and selected dependencies | Adds the proxy, shadow and helper libraries where supported |
+| Channels | All platform defaults with an available backend | Same selection rules |
+| Media | Selected by edition | Selected by edition |
+| Executables | None by default | Platform clients, sample tools, proxy, shadow, codec tools where available |
+| Build type | `MinSizeRel`, stripped, one SONAME file per library | `Release`, development names kept |
 
-The profiles share nothing at build time except the FreeRDP source checkout;
-each one wipes and repopulates `pyfreerdpnative/_libs` (and `_bin` for full), so
-build the one you want to ship last. In CI every platform produces both as
-separate artifacts (`freerdp-<ref>-<platform>-minimal` / `-full`).
+Each build repopulates `pyfreerdpnative/_libs`. Build the profile you want to
+ship last. Run both scripts with the same edition and profile.
 
 `--profile full` defaults to `--edition media` and implies `--with-executables`;
 `--profile minimal` defaults to `--edition standard`. Any profile can be paired
 with any edition. On Windows every edition consumes a vcpkg prefix (at least
-OpenSSL/zlib/cJSON); media activation is driven by what the prefix actually
+OpenSSL/zlib/cJSON/uriparser); media activation is driven by what the prefix actually
 contains, and the script refuses a prefix that does not match the edition.
 
 ### What "full" means per platform
@@ -172,61 +170,112 @@ encoded once in `FULL_PLATFORM` in `build_freerdp.py`:
 
 | Platform | shadow server | proxy | sample server | winpr tools | client executables |
 |---|---|---|---|---|---|
-| Linux | yes (X11 subsystem) | yes | yes | yes | xfreerdp, wlfreerdp, sdl-freerdp (if SDL3) |
+| Linux | yes (X11 and optional Mutter) | yes | yes | yes | xfreerdp, wlfreerdp, sdl-freerdp (if SDL3) |
 | macOS | **no** - upstream: "Mac shadow server implementation no longer compiles" | yes | yes | yes | sdl-freerdp (brew sdl3 + sdl3_ttf) |
 | Windows | **on by default** (DXGI capture; upstream marks it unmaintained). Disable with `--no-windows-shadow` / untick the `windows_shadow` dispatch input | yes | yes | yes | wfreerdp, sdl-freerdp (vcpkg sdl3 + sdl3-ttf) |
 | Android | no | no | no | no | none (libraries only; media + channels included) |
-| iOS | no | no | no | no | none (static libraries only; no libusb - no USB host API) |
+| iOS | no | no | no | no | none (shared or static libraries, no USB host API) |
 
 ## Quick start (Linux / macOS)
 
 ```bash
-# 1. system toolchain (Debian/Ubuntu; the script prints the exact list)
+# Debian/Ubuntu with a C23 compiler
 sudo apt-get install -y build-essential cmake ninja-build git pkg-config nasm patchelf \
     libssl-dev zlib1g-dev libkrb5-dev libcjson-dev libicu-dev libudev-dev libv4l-dev \
+    libusb-1.0-0-dev linux-libc-dev libcups2-dev libpcsclite-dev opensc-pkcs11 \
+    libglib2.0-dev libjson-glib-dev uuid-dev meson libpam0g-dev \
     libx11-dev libxext-dev libxrandr-dev libxinerama-dev libxfixes-dev libxcursor-dev \
     libxi-dev libxv-dev libxkbfile-dev libxkbcommon-dev libwayland-dev wayland-protocols \
-    libasound2-dev libpng-dev libjpeg-dev libcairo2-dev xvfb
+    libasound2-dev libpng-dev libjpeg-dev libcairo2-dev xvfb xauth
 
-# minimal: libraries only, ~10 min
-python scripts/build_freerdp.py --target host --profile minimal
-python scripts/validate_build.py --profile minimal          # expect 4 passed
+# Optional Linux Mutter shadow backend
+sudo apt-get install -y libsystemd-dev libpipewire-0.3-dev libei-dev
 
-# full: dependencies (~10 min, cached by CI) + FreeRDP with everything (~15 min)
-python scripts/build_deps.py --target host
-python scripts/build_freerdp.py --target host --profile full
-python scripts/validate_build.py --media --executables --loopback   # expect 16 passed
+# On macOS use Homebrew for the toolchain and libraries
+# brew install cmake ninja pkg-config nasm openssl@3 cjson krb5 opensc uriparser sdl3 sdl3_ttf
+
+# Library build
+python scripts/build_deps.py --profile minimal --edition standard
+python scripts/build_freerdp.py --profile minimal --edition standard
+python scripts/validate_build.py --profile minimal --edition standard --require-modules
+
+# Full media build
+python scripts/build_deps.py --profile full --edition media
+python scripts/build_freerdp.py --profile full --edition media
+python scripts/validate_build.py --profile full --edition media --media --executables --require-modules
 ```
+
+For a local Linux TLS session add `--loopback`. Use `--headless` together
+with `--loopback` to exercise the sample client without a display. Add
+`--no-usb` on hosts without a USB bus. The loader still checks the staged
+libraries. The media loopback opens a generated H.264 clip via RDPECAM.
 
 ## What ends up in the package
 
-```
-pyfreerdpnative/_libs/        libwinpr3, libfreerdp3, libfreerdp-client3, libfreerdp-server3,
-                        libfreerdp-shadow3, libfreerdp-server-proxy3, librdtk0, libuwac0,
-                        libavcodec, libavutil, libswscale, libswresample, libavformat,
-                        libavfilter, libavdevice, libopenh264, libusb-1.0
-                        (+ OpenSSL/zlib DLLs on Windows; freerdp3/proxy/ modules on Linux)
-pyfreerdpnative/_bin/         xfreerdp, wlfreerdp (Linux) / wfreerdp (Windows), sfreerdp-server,
-                        freerdp-shadow-cli, freerdp-proxy, winpr-makecert, winpr-hash,
-                        ffmpeg, ffprobe, h264enc, h264dec (+ openh264-config/), listdevs
-                        (Windows: executables live in _libs/ next to their DLLs)
-```
+`pyfreerdpnative/_libs/` contains the native libraries, runtime-loaded
+providers and, for full builds, executables and proxy modules. Linux uses
+`$ORIGIN` and macOS uses loader-relative install names. Keep the whole
+directory together when moving a build.
 
-Every shared object is relocatable (`$ORIGIN` / `@loader_path`), every
-executable finds `../_libs`. Nothing needs `LD_LIBRARY_PATH`. The only
-external requirements are the OS itself and, on Windows, the VC++ 2015-2022
-redistributable that Python already installs.
+| Feature | Linux | macOS | Windows | Android / iOS |
+|---|---|---|---|---|
+| URI parsing | Pinned uriparser | Homebrew | vcpkg | Target-built uriparser |
+| Kerberos | MIT krb5 | Homebrew MIT krb5 when installed | Native SSPI | Disabled |
+| Microsoft identity broker | sso-mib shared library | — | — | — |
+| Smart cards | pcsc-lite, OpenSC PKCS#11 | PCSC framework, OpenSC PKCS#11 | Native WinSCard | No desktop providers |
+| Printing | CUPS | System CUPS | Win32 spooler | Disabled |
+| OSS playback and capture | Kernel soundcard headers | — | — | — |
+
+Linux builds pin uriparser 1.0.3 and sso-mib 0.6.0. The builder stages
+the linked runtime libraries and explicitly copies the dynamically loaded
+OpenSC and pcsc-lite providers. System frameworks, kernel APIs and Windows
+OS DLLs stay on the host. OSS uses the sound device API directly. A running
+PC/SC service, a print queue or an identity broker may be needed at runtime.
+The package does not provision host services or credentials.
 
 ### Channels
 
-All FreeRDP channels are compiled into the libraries (FreeRDP 3 has no
-plugin files). Client side: drdynvc, rdpdr, cliprdr, rdpsnd, audin, rdpgfx,
-disp, rail, rdpei, ainput, location, echo, encomsp, remdesk, drive, smartcard,
-video, geometry, serial/parallel (Linux), **urbdrc** (USB, via libusb) and
-**rdpecam** (camera, Linux/V4L). Server side: everything with a server half,
-including telemetry, rdpemsc and rdpecam. `--list-channels` prints the table;
-`--enable-channel` / `--disable-channel` adjust it; the script re-reads
-`CMakeCache.txt` after configure and fails if CMake dropped one.
+The build links channels into the FreeRDP libraries. Use `--list-channels`
+with the selected target and edition, then `--enable-channel NAME` or
+`--disable-channel NAME` for overrides. The builder checks the resulting
+CMake cache and generated addin table. It skips missing client implementations
+when building older checkouts and preserves available server implementations.
+
+* `rdpeci` is Core Input. The CLI accepts the release-note spelling `rdeci`.
+* `rdpemsc` enables mouse cursor updates on the client and server.
+* `rdaccess` relays NVDA speech and braille over a Unix socket. The build
+  enables it on Linux, macOS, Android and iOS.
+* `rdpecam` server support is independent of capture libraries. The client
+  needs a usable source from the table below.
+
+| Platform | Native source | Other sources |
+|---|---|---|
+| Linux | V4L with kernel headers and libusb | FFmpeg movie or GStreamer |
+| macOS | AVFoundation | FFmpeg movie or GStreamer |
+| Windows | No native capture backend in the tag | FFmpeg movie or GStreamer |
+| Android | Camera2, API 24+ | FFmpeg movie |
+| iOS | AVFoundation | FFmpeg movie |
+
+The movie backend plays a file. On Windows use the `media` or `ffmpeg`
+edition for file playback. Live capture requires a target GStreamer SDK
+with the core, app and video libraries and suitable runtime plugins. Place
+the SDK's pkg-config files in the target prefix. Desktop Linux can also
+use system GStreamer when no other source is available. See
+[virtual channels](../docs/CHANNELS.md) for runtime selection and
+[mobile builds](../docs/MOBILE.md) for app permissions.
+
+### Optional FreeRDP 3.35 features
+
+Full desktop builds select UDP multitransport and its server half together.
+SDL3 with SDL3_ttf enables SDL audio. On Linux, Mutter shadow capture needs
+libsystemd, PipeWire and libei 1.1 or newer. Unix desktop builds enable
+experimental AV2 when a compatible decoder is available. Windows clipboard
+builds include OLE file transfer.
+
+To include the optional per-user `lsa4posix` daemon and CLI, add
+`--enable-channel rdpear` to the full Linux build with MIT Kerberos installed.
+This enables the in-process fallback when the daemon is unavailable. Building
+the tools does not start a service.
 
 ### Media
 
@@ -335,9 +384,9 @@ FreeRDP's own support matrix, in `krb5_options()` in `build_freerdp.py`:
 
 | Platform | Kerberos | Source | Ships in package |
 |---|---|---|---|
-| Linux (both profiles) | **on** | MIT krb5 via `WITH_KRB5=ON` (FreeRDP's default; upstream CI builds it) | full: `libkrb5`, `libk5crypto`, `libcom_err`, `libkrb5support` bundled into `_libs`. minimal: uses the distro's krb5 runtime (part of every mainstream base install) — zero size cost |
-| Windows (both) | **on** | the OS: winpr forwards to native SSPI (`WITH_NATIVE_SSPI` is forced on for WIN32), Kerberos/Negotiate come from `secur32.dll` | nothing needed |
-| macOS | **off** by default | FreeRDP's `FindKRB5` rejects Apple's system Kerberos ("MITKerberosShim is deprecated and not supported") and upstream's macOS CI builds with `WITH_KRB5=OFF`. Homebrew MIT krb5 works but is not upstream-verified: `brew install krb5 && build_freerdp.py --with-krb5` (dylibs are then bundled) | — |
+| Linux (both profiles) | **on** with development headers | MIT krb5 | Linked runtime libraries bundled into `_libs` |
+| Windows (both) | **on** | Native SSPI | System libraries |
+| macOS | **auto** | Homebrew MIT krb5, required with `--with-krb5` | Linked Homebrew dylibs bundled |
 | Android, iOS | **off** | upstream CI sets `WITH_KRB5=OFF`; no supported krb5 build | — |
 
 Full on Linux **requires** krb5 (`libkrb5-dev` / `krb5-devel`) and fails with a
@@ -450,7 +499,7 @@ Summary. Additionally the `links` job attaches every artifact to the rolling
 pre-release `freerdp-libs-<freerdp_ref>` on each push to `main`, on
 `workflow_dispatch` with `publish_release`, and on `release: published`, so
 there are permanent download URLs of the form
-`https://github.com/<owner>/<repo>/releases/download/freerdp-libs-3.33.1/freerdp-3.33.1-<platform>-<profile>.tar.gz`
+`https://github.com/<owner>/<repo>/releases/download/freerdp-libs-3.35.0/freerdp-3.35.0-<platform>-<profile>.tar.gz`
 (`.zip` on Windows).
 
 ## Reproducibility
@@ -458,7 +507,7 @@ there are permanent download URLs of the form
 Sources are pinned by version and SHA-256 (`KNOWN_HASHES`); `vcpkg.json` pins
 a registry baseline (resolved at build time against the runner's vcpkg clone,
 falling back to its HEAD if the pinned commit is absent - the chosen commit is
-printed and stored in the diagnostics); FreeRDP is pinned by tag (`--ref`, default 3.33.1). CI
+printed and stored in the diagnostics); FreeRDP is pinned by tag (`--ref`, default 3.35.0). CI
 caches `build/deps/<label>` keyed on the hash of `build_deps.py` +
 `vcpkg.json`, so a dependency change rebuilds everything and nothing else does.
 To bump a dependency: change the version in `SOURCES`, run
@@ -468,8 +517,6 @@ To bump a dependency: change the version in `SOURCES`, run
 
 * Windows `arm64` and `x86` FreeRDP builds are cross-compiled; the workflow
   load-tests arm64 natively on `windows-11-arm` and x86 with a 32-bit Python.
-* `rdpecam`'s client half has a capture backend only on Linux (V4L) in FreeRDP
-  3.33.1; the server half is built everywhere.
 * GSM 6.10, MS-ADPCM, G.723.1 and A-law/µ-law audio go through FreeRDP's
   built-in codecs, not FFmpeg (upstream filters them out of the FFmpeg backend
   unless `WITH_DSP_EXPERIMENTAL`).

@@ -121,3 +121,9 @@ def test_context_roundtrip(api):
         assert api.freerdp_settings_get_string(s, settings_keys.FreeRDP_ServerHostname) == b"host.example"
     finally:
         api.freerdp_client_context_free(ctx)
+
+
+def test_core_input_header():
+    from pyfreerdpnative.freerdp.channels import rdpeci
+    assert rdpeci.RDPECI_CHANNEL_NAME == "rdpeci"
+    assert rdpeci.RDPECI_DVC_CHANNEL_NAME == "Microsoft::Windows::RDS::CoreInput"

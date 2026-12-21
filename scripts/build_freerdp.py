@@ -4,7 +4,7 @@ build_freerdp.py - fetch + compile FreeRDP (client + server), copy artifacts
                    into pyfreerdpnative/_libs/.
 
 Usage:
-    python -m pyfreerdpnative.scripts.build_freerdp [--ref 3.33.1]
+    python -m pyfreerdpnative.scripts.build_freerdp [--ref 3.35.0]
                                               [--prefix /opt/freerdp]
                                               [--target {host,android,ios}]
                                               [--abi arm64-v8a]
@@ -56,8 +56,7 @@ silently-disabled channel simply isn't there. This script therefore:
       clipboard/audio/gfx/rail/etc. with connecting clients;
     * enables the client side of every channel whose dependencies are met
       by the default toolchain, and leaves the ones that need extra system
-      libraries (urbdrc/libusb, printer/cups, rdpecam/ffmpeg, tsmf) OFF
-      until you ask for them;
+      libraries to the platform and dependency probes below;
     * re-reads CMakeCache.txt after configure and fails fast if CMake
       dropped a channel we asked for.
 
@@ -81,7 +80,7 @@ import sys
 import tempfile
 
 REPO_URL = "https://github.com/FreeRDP/FreeRDP.git"
-DEFAULT_REF = "3.33.1"  # old versions: "3.33.0", "3.32.2", "3.16.0"
+DEFAULT_REF = "3.35.0"  # old versions: "3.33.0", "3.32.2", "3.16.0"
 
 
 # ---------------------------------------------------------------------------
@@ -207,7 +206,7 @@ def fetch_source(ref, dest):
 # ---------------------------------------------------------------------------
 
 # Channel table, taken from channels/*/ChannelOptions.cmake in FreeRDP
-# 3.32.2 and 3.33.0 (same channel list). Keys are the CMake channel names (CHANNEL_<NAME> after upper()).
+# 3.35.0. Keys are the CMake channel names (CHANNEL_<NAME> after upper()).
 #
 #   type    : "static" (goes over the MCS/static virtual channel layer),
 #             "dynamic" (needs drdynvc), "device" (needs rdpdr).
@@ -266,26 +265,31 @@ CHANNELS = {
     "parallel": dict(type="device",  client=True,  server=False, default=True,
                      note="parallel port redirection; Linux only",
                      platforms=("Linux",)),
+    "rdpeci":   dict(type="dynamic", client=True,  server=False, default=True,
+                     note="Core Input (keyboard and mouse)"),
+    "rdaccess": dict(type="dynamic", client=True,  server=False, default=True,
+                     platforms=("Linux", "Darwin", "Android", "iOS"),
+                     note="NVDA speech and braille relay over Unix sockets"),
+    "rdpemsc":  dict(type="dynamic", client=True,  server=True, default=True,
+                     note="mouse cursor shape"),
     # -- server-only channels (no client half exists upstream) ------------
     "telemetry": dict(type="dynamic", client=False, server=True, default=True,
                       note="telemetry (server only)"),
-    "rdpemsc":  dict(type="dynamic", client=False, server=True,  default=True,
-                     note="mouse cursor shape (server only)"),
     "gfxredir": dict(type="dynamic", client=False, server=True,  default=False,
                      note="graphics redirection, upstream default OFF "
                           "(server only)"),
-    # -- channels that need extra system libraries: OFF by default --------
+    # -- channels with a platform-specific backend or extra dependencies --
     "rdpecam":  dict(type="dynamic", client=True,  server=True,  default=True,
-                     note="camera redirection; server side has no deps and "
-                          "is ON, client needs FFmpeg swscale (+ v4l) so it "
-                          "stays OFF until --enable-channel rdpecam",
-                     deps="ffmpeg", client_default=False),
+                     note="camera: V4L, AVFoundation, Android Camera2, "
+                          "FFmpeg movie or GStreamer; server needs no capture API",
+                     deps="camera", client_default=False),
     "urbdrc":   dict(type="dynamic", client=True,  server=False, default=False,
                      note="USB redirection; needs libusb-1.0",
                      deps="libusb"),
-    "printer":  dict(type="device",  client=True,  server=False, default=False,
-                     note="printer redirection; needs CUPS",
-                     deps="cups", extra=["-DWITH_CUPS=ON"]),
+    "printer":  dict(type="device",  client=True,  server=False, default=True,
+                     platforms=("Linux", "Darwin", "Windows"),
+                     note="CUPS on Linux/macOS, native spooler on Windows",
+                     deps="cups"),
     "tsmf":     dict(type="dynamic", client=True,  server=False, default=False,
                      note="legacy multimedia redirection; deprecated, needs "
                           "GStreamer or FFmpeg", deps="gstreamer"),
@@ -304,24 +308,23 @@ CHANNELS = {
 # .github/workflows/*.yml run `--require-version N` first so a stale copy of
 # this script fails in one second with a clear message instead of ten minutes
 # into a CMake configure with baffling errors.
-BUILD_SCRIPT_VERSION = 43
+BUILD_SCRIPT_VERSION = 44
 
 # ---------------------------------------------------------------------------
 # Build profiles
 # ---------------------------------------------------------------------------
 #
 #   minimal      size-optimised library package: libwinpr3, libfreerdp3,
-#                libfreerdp-client3, libfreerdp-server3 with every channel
-#                that needs no external library. MinSizeRel, stripped, no
-#                executables, no FFmpeg/OpenH264/libusb, no shadow/proxy.
-#                This is what the Python wheel ships.
+#                libfreerdp-client3, libfreerdp-server3 with platform channels.
+#                MinSizeRel, stripped, no executables or shadow/proxy.
+#                The selected edition controls the media libraries.
 #
 #   full         feature-complete: everything minimal has, plus FFmpeg +
 #                OpenH264 (H.264 encode/decode, AAC/Opus DSP, swscale),
 #                libusb (urbdrc USB redirection; rdpecam camera on Linux),
 #                the proxy and sample servers, winpr tools, the platform
 #                client(s), and - where upstream supports it - the shadow
-#                server. Release build. Executables are staged in _bin/.
+#                server. Release build. Executables are staged in _libs/.
 #
 #   client-only / server-only   library-only variants of minimal.
 #
@@ -329,8 +332,7 @@ BUILD_SCRIPT_VERSION = 43
 # single source of truth (facts from FreeRDP's own CMake):
 #
 #   shadow     server/CMakeLists.txt: "Mac shadow server implementation no
-#              longer compiles" -> never on macOS; upstream's Windows CI
-#              builds with WITH_SHADOW=OFF -> off on Windows; Linux only.
+#              longer compiles". Linux and Windows provide shadow backends.
 #   proxy      portable (needs cJSON for config) -> desktop hosts.
 #   sample     portable -> desktop hosts (it is the loopback test server).
 #   client     xfreerdp/wlfreerdp (Linux, X11/Wayland), wfreerdp (Windows),
@@ -390,7 +392,18 @@ def profile_options(profile, host_os, sdl=False, windows_shadow=None,
             # Client UDP multitransport (MS-RDPEUDP/-RDPEUDP2/-RDPEMT), new and
             # experimental in 3.33.0, needs OpenSSL - every desktop build has it.
             # Without it the client declines the server's UDP offer.
-            opts.append("-DWITH_RDPEUDP=ON")
+            opts += ["-DWITH_RDPEUDP=ON", "-DWITH_RDPEUDP_SERVER=ON"]
+            if sdl == "sdl3":
+                opts += ["-DWITH_SDL_LINK_SHARED=ON", "-DWITH_SDL_AUDIO=ON"]
+            if host_os == "Linux" and all(_pkg_config_has(m) for m in (
+                    "libsystemd", "libpipewire-0.3", "libei-1.0 >= 1.1")):
+                opts.append("-DWITH_SHADOW_MUTTER=ON")
+            # AV2 is experimental. An empty codec stub is not useful.
+            if host_os in ("Linux", "Darwin"):
+                if _pkg_config_has("avm"):
+                    opts += ["-DWITH_GFX_AV2=ON", "-DWITH_AVM=ON"]
+                elif _pkg_config_has("dav2d"):
+                    opts += ["-DWITH_GFX_AV2=ON", "-DWITH_DAV2D=ON"]
         return opts
     # minimal / client-only / server-only: small.
     return [
@@ -586,7 +599,7 @@ def stage_aad_helpers(prefixes, libs_dir, qt_prefix=None):
 def sdl_available(host_os, deps_prefix=None):
     """
     Which SDL the sdl-freerdp client can be built against: "sdl3", "sdl2" or
-    False. FreeRDP 3.33.1 prefers SDL3 and keeps a deprecated SDL2 client as a
+    False. FreeRDP 3.35.0 prefers SDL3 and keeps a deprecated SDL2 client as a
     fallback (client/SDL/CMakeLists.txt auto-detects both); distributions
     older than SDL3 - Ubuntu 24.04, for instance - only ship SDL2.
     """
@@ -600,7 +613,8 @@ def sdl_available(host_os, deps_prefix=None):
         if has("SDL2*.lib") and has("SDL2_ttf*.lib"):
             return "sdl2"
         return False
-    if _pkg_config_has("sdl3") and _pkg_config_has("sdl3-ttf"):
+    if _pkg_config_has("sdl3") and any(_pkg_config_has(pc) for pc in
+                                       ("sdl3-ttf", "SDL3_ttf", "sdl3_ttf")):
         return "sdl3"
     if _pkg_config_has("sdl2") and _pkg_config_has("SDL2_ttf"):
         return "sdl2"
@@ -613,20 +627,13 @@ def sdl_available(host_os, deps_prefix=None):
 #
 # FreeRDP implements Kerberos through winpr's SSPI. Where it comes from:
 #
-#   Linux     MIT krb5 (or Heimdal) via -DWITH_KRB5=ON. FreeRDP's own default
-#             and what upstream CI builds. Enabled in BOTH profiles: the
-#             library size cost is nil (winpr links the system libkrb5). The
-#             full profile bundles libkrb5/libk5crypto/libcom_err/
-#             libkrb5support into _libs; minimal relies on the distro's
-#             krb5-libs (installed by default on all mainstream distros).
+#   Linux     MIT krb5 (or Heimdal) via WITH_KRB5. The dependency walk
+#             stages its runtime libraries in both profiles.
 #   Windows   the OS: winpr uses native SSPI (WITH_NATIVE_SSPI is forced ON
 #             for WIN32), so Kerberos/Negotiate come from secur32.dll.
 #             Nothing to build or ship.
-#   macOS     OFF by default. FreeRDP's FindKRB5 rejects the system Kerberos
-#             ("Apple MITKerberosShim is deprecated and not supported") and
-#             upstream's macOS CI builds with WITH_KRB5=OFF. Homebrew's MIT
-#             krb5 is usable but not upstream-verified: opt in with
-#             --with-krb5 (needs `brew install krb5`; the dylibs are bundled).
+#   macOS     Use Homebrew MIT krb5 when installed. Apple's shim is
+#             rejected by FindKRB5. --with-krb5 requires the brew package.
 #   Android   OFF - upstream CI sets WITH_KRB5=OFF; no supported krb5 build.
 #   iOS       OFF - same.
 
@@ -648,7 +655,7 @@ def krb5_options(profile, host_os, target="host", with_krb5=None):
         # Native SSPI: Kerberos is provided by Windows itself.
         return [], None
     if host_os == "Darwin":
-        if not with_krb5:
+        if with_krb5 is False:
             return ["-DWITH_KRB5=OFF"], None
         cfg = None
         if have("brew"):
@@ -660,6 +667,9 @@ def krb5_options(profile, host_os, target="host", with_krb5=None):
                     cfg = os.path.join(pfx, "bin", "krb5-config")
             except (OSError, subprocess.CalledProcessError):
                 pass
+        if not cfg and with_krb5 is None:
+            print("[probe] Homebrew MIT Kerberos unavailable; skipping krb5")
+            return ["-DWITH_KRB5=OFF"], None
         if not cfg:
             raise SystemExit("--with-krb5 on macOS needs Homebrew MIT "
                              "Kerberos: brew install krb5")
@@ -708,7 +718,11 @@ PROFILE_SIDES = {
 
 
 def _norm_set(names):
-    return set(n.strip().lower() for n in (names or []) if n.strip())
+    names = set(n.strip().lower() for n in (names or []) if n.strip())
+    if "rdeci" in names:
+        names.remove("rdeci")
+        names.add("rdpeci")
+    return names
 
 
 def resolve_channels(profile, host_os, enable=None, disable=None):
@@ -735,10 +749,13 @@ def resolve_channels(profile, host_os, enable=None, disable=None):
             result.append((name, False, False, False))
             continue
         plats = spec.get("platforms")
+        if name == "rdaccess" and host_os == "Windows" and name in enable:
+            raise SystemExit("rdaccess requires Unix sockets and is unsupported on Windows")
         if plats and host_os not in plats and name not in enable:
             result.append((name, False, False, False))
             continue
-        forced = name in enable
+        native_camera = name == "rdpecam" and host_os in ("Android", "Darwin", "iOS")
+        forced = name in enable or native_camera
         on = spec["default"] or forced
         client = (want_client and spec["client"] and on
                   and (forced or spec.get("client_default", True)))
@@ -811,6 +828,70 @@ def expected_channel_cache(profile, host_os, enable=None, disable=None):
             expected["CHANNEL_{0}_CLIENT".format(up)] = "ON" if client else "OFF"
             expected["CHANNEL_{0}_SERVER".format(up)] = "ON" if server else "OFF"
     return expected
+
+
+def available_channel_options(src, opts):
+    """Older --ref checkouts may lack a new client, but still ship its server."""
+    for channel in ("rdaccess", "rdpeci", "rdpemsc"):
+        root = os.path.join(src, "channels", channel)
+        if os.path.isfile(os.path.join(root, "client", "CMakeLists.txt")):
+            continue
+        key = "-DCHANNEL_" + channel.upper()
+        if key + "_CLIENT=ON" not in opts:
+            continue
+        print("[channels] {0} client unavailable in this checkout".format(channel))
+        opts = [value for value in opts if value != key + "_CLIENT=ON"]
+        if key + "_SERVER=ON" in opts:
+            opts.append(key + "_CLIENT=OFF")
+        else:
+            opts = [value for value in opts if not value.startswith(key + "_")
+                    and not value.startswith(key + "=")]
+            opts.append(key + "=OFF")
+    return opts
+
+
+def verify_selected_channels(build_dir, opts, host_os, deps_prefix):
+    """Verify the same plan sent to CMake, including the target's overrides."""
+    if "-DWITH_CHANNELS=ON" not in opts:
+        return
+    expected = dict(value[2:].split("=", 1) for value in opts
+                    if value.startswith("-DCHANNEL_") and "=" in value)
+    verify_channel_cache(build_dir, expected)
+    verify_client_table(build_dir, opts, host_os, deps_prefix)
+
+
+def verify_client_table(build_dir, opts, host_os, deps_prefix):
+    """A cached ON can survive a failed backend probe. Check the compiled-in table."""
+    if "-DWITH_CLIENT_CHANNELS=ON" not in opts:
+        return
+    path = os.path.join(build_dir, "channels", "client", "tables.c")
+    with open(path) as fh:
+        table = fh.read()
+    required = []
+    for name in ("rdaccess", "rdpeci", "rdpemsc", "rdpecam"):
+        if "-DCHANNEL_{0}_CLIENT=ON".format(name.upper()) in opts:
+            required.append(name + "_DVCPluginEntry")
+    if "-DCHANNEL_RDPECAM_CLIENT=ON" in opts:
+        backends = [b for b in camera_backends(deps_prefix, host_os)
+                    if b not in ("movie", "gst")]
+        if "-DWITH_RDPECAM_MOVIE=ON" in opts:
+            backends.append("movie")
+        if "-DWITH_RDPECAM_GSTREAMER=ON" in opts:
+            backends.append("gst")
+        if not backends:
+            raise SystemExit("[verify] no rdpecam backend selected")
+        required.extend(b + "_freerdp_rdpecam_client_subsystem_entry" for b in backends)
+    if "-DWITH_CUPS=ON" in opts:
+        required.append("cups_freerdp_printer_client_subsystem_entry")
+    for key, backend in (("WITH_OSS", "oss"), ("WITH_SDL_AUDIO", "sdl")):
+        if "-D{0}=ON".format(key) in opts:
+            for name in ("rdpsnd", "audin"):
+                if "-DCHANNEL_{0}_CLIENT=ON".format(name.upper()) in opts:
+                    required.append("{0}_freerdp_{1}_client_subsystem_entry".format(backend, name))
+    missing = [name for name in required if name not in table]
+    if missing:
+        raise SystemExit("[verify] missing static client entries: " + ", ".join(missing))
+    print("[verify] static client entries: " + ", ".join(required))
 
 
 def verify_channel_cache(build_dir, expected):
@@ -995,22 +1076,91 @@ def deps_has(deps_prefix, pc_name):
                                        pc_name + ".pc")):
             return True
     # vcpkg flattens to lib/pkgconfig too, but check the .lib as fallback.
-    return bool(glob.glob(os.path.join(deps_prefix, "lib",
-                                       "*" + pc_name.split("-")[0] + "*")))
+    stem = pc_name[3:] if pc_name.startswith("lib") else pc_name
+    for sub in ("lib", "lib64"):
+        for lib in (pc_name, stem, "lib" + stem):
+            for ext in (".lib", ".a", ".so", ".dylib"):
+                if os.path.isfile(os.path.join(deps_prefix, sub, lib + ext)):
+                    return True
+    return False
+
+
+def camera_backends(deps_prefix, host_os):
+    """Only probe libraries for the target. Never use the host SDK for mobile."""
+    backends = []
+    if host_os in ("Darwin", "iOS"):
+        backends.append("avfoundation")
+    elif host_os == "Android":
+        backends.append("android")
+    elif host_os == "Linux" and os.path.isfile("/usr/include/linux/videodev2.h"):
+        # FreeRDP's V4L code talks to the kernel and links libusb for UVC.
+        if deps_has(deps_prefix, "libusb-1.0") or _pkg_config_has("libusb-1.0"):
+            backends.append("v4l")
+    if all(deps_has(deps_prefix, pc) for pc in (
+            "libavformat", "libavcodec", "libavutil", "libswscale")):
+        backends.append("movie")
+    # A GStreamer SDK can supply a real capture pipeline on Windows. Do
+    # not pick up an unrelated desktop GStreamer on a cross build.
+    if host_os in ("Linux", "Darwin", "Windows"):
+        gst = ("gstreamer-1.0", "gstreamer-app-1.0", "gstreamer-video-1.0")
+        if all(deps_has(deps_prefix, pc) for pc in gst) or (
+                not backends and host_os == "Linux" and all(_pkg_config_has(pc) for pc in gst)):
+            backends.append("gst")
+    return backends
 
 
 def media_channels(deps_prefix, host_os, target="host"):
-    """Extra channels to enable when the deps prefix provides their libs."""
-    if not deps_prefix:
-        return []
+    """Additional client channels provided by the target and its dependencies."""
     chans = []
-    if deps_has(deps_prefix, "libusb-1.0") and target != "ios":
+    if deps_has(deps_prefix, "libusb-1.0") and host_os != "iOS" and target != "ios":
         chans.append("urbdrc")
-    # rdpecam client: needs swscale and a capture backend - V4L on Linux and,
-    # new in FreeRDP 3.33.1, AVFoundation on macOS. Server side is always on.
-    if host_os in ("Linux", "Darwin") and target == "host" and deps_has_ffmpeg(deps_prefix):
+    if camera_backends(deps_prefix, host_os):
         chans.append("rdpecam")
     return chans
+
+
+def enabled_channels(profile, host_os, deps_prefix, enable=None, disable=None):
+    """Explicit disables beat automatic selections, never an explicit enable."""
+    names = _norm_set(enable)
+    if PROFILE_SIDES[profile][0]:
+        names.update(set(media_channels(deps_prefix, host_os)) - _norm_set(disable))
+    return sorted(names)
+
+
+def feature_options(host_os, deps_prefix, opts):
+    """Derive dependent switches from the final client/channel choices."""
+    def selected(name):
+        return "-DCHANNEL_{0}_CLIENT=ON".format(name) in opts
+
+    def switch(key, on):
+        return "-D{0}={1}".format(key, "ON" if on else "OFF")
+
+    unix = host_os in ("Linux", "Darwin")
+    client = "-DWITH_CLIENT_COMMON=ON" in opts
+    pcsc = unix and selected("SMARTCARD")
+    uri = (host_os in ("Darwin", "Windows") or deps_has(deps_prefix, "liburiparser")
+           or (host_os == "Linux" and _pkg_config_has("liburiparser")))
+    extra = [switch("WITH_URIPARSER", uri), switch("WITH_PCSC", pcsc),
+             switch("WITH_SMARTCARD_PCSC", pcsc), switch("WITH_PKCS11", pcsc)]
+    if host_os != "Windows":
+        extra.append(switch("WITH_CUPS", unix and selected("PRINTER")))
+    elif client:
+        extra.append(switch("WITH_CLIPRDR_FILE_WIN32", selected("CLIPRDR")))
+    if host_os == "Linux" and client:
+        sso = (deps_has(deps_prefix, "sso-mib") or _pkg_config_has("sso-mib >= 0.5.0"))
+        extra += [switch("WITH_SSO_MIB", sso),
+                  switch("WITH_OSS", os.path.isfile("/usr/include/linux/soundcard.h")
+                         and (selected("AUDIN") or selected("RDPSND")))]
+    if selected("RDPECAM"):
+        backends = camera_backends(deps_prefix, host_os)
+        if not backends:
+            raise SystemExit("rdpecam client needs V4L + libusb, a GStreamer SDK "
+                             "or an FFmpeg prefix with avformat/avcodec/avutil/swscale")
+        extra += [switch("WITH_RDPECAM_MOVIE", "movie" in backends),
+                  switch("WITH_RDPECAM_GSTREAMER", "gst" in backends)]
+        if host_os == "Linux" and "v4l" not in backends:
+            extra.append("-DCMAKE_DISABLE_FIND_PACKAGE_V4L=ON")
+    return extra
 
 
 def cmake_options_for(profile, host_os, enable_channels=None,
@@ -1088,8 +1238,6 @@ def cmake_options_for(profile, host_os, enable_channels=None,
             "-DWITH_X11={0}".format(x11),
             "-DWITH_WAYLAND={0}".format(wayland),
             "-DWITH_ALSA=ON",
-            "-DWITH_CUPS=OFF",
-            "-DWITH_PCSC=OFF",
         ]
     elif host_os == "Darwin":
         opts += [
@@ -1123,15 +1271,13 @@ def cmake_options_for(profile, host_os, enable_channels=None,
     # (WITH_CLIENT_WINDOWS / WITH_CLIENT_SDL are decided by profile_options.)
 
     if deps_prefix:
-        enable_channels = list(enable_channels or []) + media_channels(
-            deps_prefix, host_os)
         opts += media_options(deps_prefix, host_os)
     if executables:
         opts += executable_options(profile, host_os)
 
-    opts += channel_options(profile, host_os, enable_channels,
-                            disable_channels, channels_enabled)
-
+    enabled = enabled_channels(profile, host_os, deps_prefix, enable_channels, disable_channels)
+    opts += channel_options(profile, host_os, enabled, disable_channels, channels_enabled)
+    opts += feature_options(host_os, deps_prefix, opts)
     return dedupe_defines(common + opts)
 
 
@@ -1340,6 +1486,9 @@ def _pkg_config_has(module):
 def deps_env(deps_prefix, cross=False):
     """Environment additions so pkg-config finds the deps prefix."""
     env = dict(os.environ)
+    if cross:
+        env.pop("PKG_CONFIG_PATH", None)
+        env["PKG_CONFIG_LIBDIR"] = ""
     if not deps_prefix:
         return env
     pcs = [os.path.join(deps_prefix, "lib", "pkgconfig"),
@@ -1569,6 +1718,58 @@ endif()
     print("[patch] qt-aad-helper: Qt location scoped to its directory; optional")
 
 
+def _patch_apple_channels(src):
+    """Darwin has FD_CLOEXEC and SO_NOSIGPIPE instead of Linux socket flags."""
+    path = os.path.join(src, "channels", "rdaccess", "client", "rdaccess_main.c")
+    if os.path.isfile(path):
+        with open(path) as fh:
+            text = fh.read()
+        old = "const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);"
+        if old in text:
+            text = text.replace("#include <errno.h>", "#include <errno.h>\n#include <fcntl.h>")
+            text = text.replace(old, """const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    const int on = 1;
+    if (fd >= 0 && (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 ||
+                    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on)) < 0))
+    {
+        close(fd);
+        return -1;
+    }""")
+            text = text.replace("MSG_DONTWAIT | MSG_NOSIGNAL", "MSG_DONTWAIT")
+            with open(path, "w") as fh:
+                fh.write(text)
+    # WinPR dlopens this module. dyld needs an explicit sibling path.
+    path = os.path.join(src, "winpr", "libwinpr", "ncrypt", "ncrypt_pkcs11.c")
+    if os.path.isfile(path):
+        with open(path) as fh:
+            text = fh.read()
+        if '"opensc-pkcs11.so"' in text:
+            with open(path, "w") as fh:
+                fh.write(text.replace('"opensc-pkcs11.so"', '"@loader_path/opensc-pkcs11.so"'))
+
+
+def _patch_mobile_app_channels(src, platform_name):
+    """Pass the channel policy to the app super-build's nested FreeRDP project."""
+    path = os.path.join(src, "client", platform_name, "cmake", "ExternalFreeRDP.cmake")
+    with open(path) as fh:
+        text = fh.read()
+    marker = "# pyfreerdpnative mobile channels"
+    anchor = "set(FREERDP_EXTRA_CMAKE_ARGS"
+    if marker in text:
+        return
+    if anchor not in text:
+        raise SystemExit("Cannot find FreeRDP app options in " + path)
+    lines = [anchor, "    " + marker]
+    for name in ("RDACCESS", "RDPECI", "RDPEMSC", "RDPECAM"):
+        for suffix in ("", "_CLIENT"):
+            opt = "    -DCHANNEL_{0}{1}:BOOL=ON".format(name, suffix)
+            if opt.strip() not in text:
+                lines.append(opt)
+    lines += ["    -DWITH_RDPECAM_GSTREAMER:BOOL=OFF", "    -DWITH_RDPECAM_MOVIE:BOOL=OFF"]
+    with open(path, "w") as fh:
+        fh.write(text.replace(anchor, "\n".join(lines), 1))
+
+
 def patch_source_tree(src, host_os, profile, windows_shadow=None):
     """
     Fix upstream bugs in the fetched FreeRDP tree that would otherwise make a
@@ -1586,6 +1787,10 @@ def patch_source_tree(src, host_os, profile, windows_shadow=None):
        compile; named vs nameless unions have identical layout, so mixing
        the two across translation units is ABI-safe.
     """
+    if host_os in ("Darwin", "iOS", "iOS-app"):
+        _patch_apple_channels(src)
+    if host_os in ("Android-app", "iOS-app"):
+        _patch_mobile_app_channels(src, host_os.split("-")[0])
     # Upstream bugs the AAD helpers expose, on every platform.
     _patch_winpr_objc_bool(src)
     _patch_webview_helper_threads(src)
@@ -1644,6 +1849,8 @@ def build_host(src, prefix, jobs, profile, enable_channels=None,
     patch_source_tree(src, host_os, profile, windows_shadow)
     cfg_extra_toolset = []
     sdl = profile == "full" and sdl_available(host_os, deps_prefix)
+    if host_os == "Windows" and win_target != "10" and sdl == "sdl3":
+        sdl = False  # SDL3 audio and frontend here require a shared SDL3
     if profile == "full":
         print("[build] SDL client: {0}".format(
             "{0} (deprecated upstream)".format(sdl) if sdl == "sdl2"
@@ -1674,6 +1881,13 @@ def build_host(src, prefix, jobs, profile, enable_channels=None,
             cfg_extra_toolset.append(win_toolset)
     krb_opts, krb_libdir = krb5_options(profile, host_os, "host", with_krb5)
     opts += krb_opts
+    if host_os == "Linux" and "-DCHANNEL_RDPEAR_CLIENT=ON" in opts:
+        if "-DWITH_KRB5=ON" not in krb_opts or not _pkg_config_has("mit-krb5"):
+            raise SystemExit("rdpear requires MIT Kerberos on Linux")
+        # The optional daemon is built only for an explicit RDPEAR request.
+        # No service is started or installed on the build host.
+        if profile == "full" and executables:
+            opts += ["-DWITH_LSA4POSIX=ON", "-DWITH_RDPEAR_INPROC_FALLBACK=ON"]
     print("[build] Kerberos: {0}".format(
         "native SSPI (Windows)" if host_os == "Windows" else
         ("ON" if "-DWITH_KRB5=ON" in krb_opts else "OFF")))
@@ -1686,8 +1900,9 @@ def build_host(src, prefix, jobs, profile, enable_channels=None,
     extra = os.environ.get("PYFREERDP_EXTRA_CMAKE", "").split()
     env = deps_env(deps_prefix)
 
+    opts = available_channel_options(src, dedupe_defines(opts + extra))
     cfg = ["cmake", "-S", src, "-B", build_dir,
-           "-DCMAKE_INSTALL_PREFIX={0}".format(prefix)] + opts + extra
+           "-DCMAKE_INSTALL_PREFIX={0}".format(prefix)] + opts
     if any(o in ("-G", "-A") or o.startswith(("-G", "-A")) for o in extra):
         pass  # caller picked a generator via PYFREERDP_EXTRA_CMAKE
     elif host_os == "Windows":
@@ -1705,11 +1920,7 @@ def build_host(src, prefix, jobs, profile, enable_channels=None,
         cfg += ["-G", "Ninja"]
 
     run(cfg, env=env)
-    if channels_enabled:
-        verify_channel_cache(build_dir, expected_channel_cache(
-            profile, host_os,
-            list(enable_channels or []) + media_channels(deps_prefix, host_os),
-            disable_channels))
+    verify_selected_channels(build_dir, opts, host_os, deps_prefix)
     if deps_media_available(deps_prefix):
         verify_media_cache(build_dir, deps_prefix)
     if host_os != "Windows":
@@ -1888,7 +2099,7 @@ EXPECTED_LIBS = {
     "full": ["freerdp", "freerdp-client", "freerdp-server",
              "freerdp-shadow", "winpr"],
     "client-only": ["freerdp", "freerdp-client", "winpr"],
-    "server-only": ["freerdp", "freerdp-server", "freerdp-shadow", "winpr"],
+    "server-only": ["freerdp", "freerdp-server", "winpr"],
     "minimal": ["freerdp", "freerdp-client", "freerdp-server", "winpr"],
 }
 
@@ -2126,6 +2337,56 @@ LINUX_BASELINE_LIBS = (
 )
 
 
+def smartcard_libdirs(deps_prefix, host_os):
+    """Native runtime search paths, never the build host during cross builds."""
+    dirs = []
+    if deps_prefix:
+        dirs += [os.path.join(deps_prefix, d) for d in ("lib", "lib64")]
+    if host_os == "Linux":
+        if have("pkg-config"):
+            try:
+                dirs.append(subprocess.check_output(
+                    [tool_path("pkg-config"), "--variable=libdir", "libpcsclite"],
+                    stderr=subprocess.DEVNULL).decode().strip())
+            except (OSError, subprocess.CalledProcessError):
+                pass
+        dirs += ["/usr/lib/" + platform.machine() + "-linux-gnu", "/usr/lib64", "/usr/lib"]
+    elif host_os == "Darwin" and have("brew"):
+        try:
+            prefix = subprocess.check_output(["brew", "--prefix", "opensc"],
+                                             stderr=subprocess.DEVNULL).decode().strip()
+            dirs.append(os.path.join(prefix, "lib"))
+        except (OSError, subprocess.CalledProcessError):
+            pass
+    return [d for d in dirs if d and os.path.isdir(d)]
+
+
+def stage_smartcard_modules(out_dir, host_os, dirs):
+    """PC/SC and OpenSC are opened by name. They are invisible to ldd/otool."""
+    if host_os not in ("Linux", "Darwin"):
+        return
+
+    def copy_module(name, required=True, alternatives=()):
+        for d in dirs:
+            for sub in ("", "pkcs11", "opensc"):
+                for candidate in (name,) + alternatives:
+                    src = os.path.join(d, sub, candidate)
+                    if os.path.isfile(src):
+                        shutil.copy2(os.path.realpath(src), os.path.join(out_dir, name))
+                        print("[deps] staged {0}".format(name))
+                        return
+        if required:
+            raise SystemExit("Missing {0} in {1}. Install OpenSC and pcsc-lite, "
+                             "or use --disable-channel smartcard.".format(name, dirs))
+
+    variants = ("opensc-pkcs11.dylib",) if host_os == "Darwin" else ()
+    copy_module("opensc-pkcs11.so", alternatives=variants)
+    if host_os == "Linux":
+        copy_module("libpcsclite.so.1")
+        # Newer pcsc-lite splits its implementation from the dispatch library.
+        copy_module("libpcsclite_real.so.1", required=False)
+
+
 def vendor_linux_system_libs(out_dir):
     """
     Make a Linux package self-contained: for every ELF in out_dir, resolve
@@ -2155,13 +2416,19 @@ def vendor_linux_system_libs(out_dir):
             except OSError:
                 pass
 
+    # Prefer the selected prefix's staged binaries to identically named
+    # system FFmpeg libraries, even before the final $ORIGIN rewrite.
+    env = dict(os.environ)
+    env["LD_LIBRARY_PATH"] = os.pathsep.join([out_dir] + (
+        [env["LD_LIBRARY_PATH"]] if env.get("LD_LIBRARY_PATH") else []))
     copied = []
     for _round in range(6):
         added = 0
         have = set(os.listdir(out_dir))
+        missing = set()
         for p in list(elf_files()):
             try:
-                out = subprocess.check_output(["ldd", p], stderr=subprocess.STDOUT
+                out = subprocess.check_output(["ldd", p], env=env, stderr=subprocess.STDOUT
                                               ).decode(errors="replace")
             except subprocess.CalledProcessError:
                 continue
@@ -2170,6 +2437,8 @@ def vendor_linux_system_libs(out_dir):
                     continue
                 name, _, rest = line.strip().partition(" => ")
                 path = rest.split(" (")[0].strip()
+                if path == "not found" and name not in have:
+                    missing.add(name)
                 if not path.startswith("/") or not os.path.exists(path):
                     continue
                 if name in have or is_baseline(name):
@@ -2182,6 +2451,8 @@ def vendor_linux_system_libs(out_dir):
                 copied.append(name)
                 added += 1
         if not added:
+            if missing:
+                raise SystemExit("Unresolved native dependencies: " + ", ".join(sorted(missing)))
             break
     if copied:
         print("[vendor] copied {0} system librar{1} into the package: {2}".format(
@@ -2365,9 +2636,8 @@ def bundle_windows_runtime_deps(out_dir, arch="host", deps_prefix=None,
     skipped; anything copied must have the same PE machine type as the
     FreeRDP DLLs.
     """
-    src_dirs = [d for d in (_vcpkg_bin_dir(arch),
-                            os.path.join(deps_prefix, "bin") if deps_prefix
-                            else None)
+    src_dirs = [d for d in (os.path.join(deps_prefix, "bin") if deps_prefix
+                            else None, _vcpkg_bin_dir(arch))
                 if d and os.path.isdir(d)]
     if not src_dirs:
         print("[deps] no vcpkg/deps bin dir found; not bundling runtime DLLs")
@@ -2442,9 +2712,9 @@ def bundle_unix_runtime_deps(out_dir, deps_prefix, roots=None,
     install names of the copied dylibs, and every reference to them, are
     rewritten to @rpath/<name> so @loader_path resolution works.
     """
-    if not deps_prefix and not extra_libdirs:
-        return
     sysname = platform.system()
+    if not deps_prefix and not extra_libdirs and sysname != "Darwin":
+        return
     libdirs = [d for d in ((os.path.join(deps_prefix, "lib"),
                             os.path.join(deps_prefix, "lib64"))
                            if deps_prefix else ())
@@ -2482,7 +2752,13 @@ def bundle_unix_runtime_deps(out_dir, deps_prefix, roots=None,
             if not (f.endswith(".dylib") or ".so" in f or os.access(f, os.X_OK)):
                 continue
             try:
-                deps = [os.path.basename(d) for d in _macho_deps(f)]
+                refs = _macho_deps(f)
+                # Homebrew dylibs reference their dependencies by absolute
+                # paths into other formulae, including OpenSC, krb5 and SDL3.
+                for ref in refs:
+                    if ref.startswith(("/opt/homebrew/", "/usr/local/")) and os.path.isfile(ref):
+                        available.setdefault(os.path.basename(ref), ref)
+                deps = [os.path.basename(d) for d in refs]
             except subprocess.CalledProcessError:
                 continue
         for dep in deps:
@@ -2501,7 +2777,7 @@ def bundle_unix_runtime_deps(out_dir, deps_prefix, roots=None,
         # Normalise install names: every reference into deps_prefix (or
         # to a bare @rpath name) must point at @rpath/<basename>.
         for f in staged_files():
-            if not (f.endswith(".dylib") or os.access(f, os.X_OK)):
+            if not (f.endswith((".dylib", ".so")) or os.access(f, os.X_OK)):
                 continue
             try:
                 refs = _macho_deps(f)
@@ -2510,7 +2786,8 @@ def bundle_unix_runtime_deps(out_dir, deps_prefix, roots=None,
             for ref in refs:
                 base = os.path.basename(ref)
                 if base in seen and ref != "@rpath/" + base and (
-                        (deps_prefix and ref.startswith(deps_prefix))
+                        ref.startswith(("/opt/homebrew/", "/usr/local/"))
+                        or (deps_prefix and ref.startswith(deps_prefix))
                         or any(ref.startswith(d) for d in (extra_libdirs or []))
                         or not ref.startswith("/")):
                     subprocess.check_call(["install_name_tool", "-change", ref,
@@ -2600,6 +2877,11 @@ def stage_executables(prefixes, libs_dir, deps_prefix=None, arch="host"):
             staged.append(dst)
             print("[bin] {0}".format(dst))
     if sysname == "Linux" and staged:
+        daemon = os.path.join(prefixes[0], "libexec", "lsa4posix")
+        if os.path.isfile(daemon):
+            dst = os.path.join(out, "lsa4posix")
+            shutil.copy2(daemon, dst)
+            staged.append(dst)
         pe = _ensure_patchelf()
         for p in staged:
             try:
@@ -2725,7 +3007,7 @@ def verify_executables(staged, out_dir, profile, host_os, windows_shadow=False):
 
 
 def install_into_package(artifacts, arch="host", deps_prefix=None,
-                         compact=False, krb5_libdir=None):
+                         compact=False, krb5_libdir=None, smartcard=False):
     if compact:
         artifacts = soname_only(artifacts)
     out = os.path.join(package_root(), "pyfreerdpnative", "_libs")
@@ -2755,6 +3037,11 @@ def install_into_package(artifacts, arch="host", deps_prefix=None,
     else:
         extra_dirs = list(krb5_libdir or [])
         extra_allow = list(KRB5_RUNTIME_LIBS) if krb5_libdir else []
+        if smartcard:
+            dirs = smartcard_libdirs(deps_prefix, platform.system())
+            stage_smartcard_modules(out, platform.system(), dirs)
+            extra_dirs += dirs
+            extra_allow += ["libopensc.", "libpcsclite."]
         if platform.system() == "Darwin":
             # libfreerdp3/libwinpr3 link Homebrew's OpenSSL by absolute path;
             # ship libssl/libcrypto (install names rewritten to @rpath) so
@@ -2788,7 +3075,9 @@ LINUX_APT_DEPS = [
     "libssl-dev", "zlib1g-dev",
     # 3.x: WITH_KRB5 defaults ON and hard-fails without it; JSON is needed
     # for Azure AD / RDS AAD authentication (soft-disabled if missing).
-    "libkrb5-dev", "libcjson-dev",
+    "libkrb5-dev", "libcjson-dev", "libpcsclite-dev", "opensc-pkcs11",
+    "libcups2-dev", "libv4l-dev", "libusb-1.0-0-dev", "linux-libc-dev",
+    "meson", "libglib2.0-dev", "libjson-glib-dev", "uuid-dev", "patchelf",
     # winpr's unicode layer needs ICU on Linux (or WITH_UNICODE_BUILTIN=ON).
     "libicu-dev",
     "libx11-dev", "libxext-dev", "libxrandr-dev", "libxinerama-dev",
@@ -2803,7 +3092,9 @@ LINUX_APT_DEPS = [
 LINUX_DNF_DEPS = [
     "gcc-c++", "cmake", "ninja-build", "git", "pkgconfig",
     "openssl-devel", "zlib-devel",
-    "krb5-devel", "cjson-devel",
+    "krb5-devel", "cjson-devel", "pcsc-lite-devel", "opensc", "cups-devel",
+    "libusbx-devel", "kernel-headers", "glib2-devel", "json-glib-devel",
+    "libuuid-devel", "meson", "patchelf",
     "libicu-devel",
     "libX11-devel", "libXext-devel", "libXrandr-devel", "libXinerama-devel",
     "libXfixes-devel", "libXcursor-devel", "libXi-devel", "libXv-devel",
@@ -2820,15 +3111,14 @@ DEPS_APT = {
     "libusb": ["libusb-1.0-0-dev"],
     "cups": ["libcups2-dev"],
     "gstreamer": ["libgstreamer1.0-dev", "libgstreamer-plugins-base1.0-dev"],
-    "ffmpeg": ["libavcodec-dev", "libavutil-dev", "libswscale-dev",
-               "libv4l-dev"],
+    "camera": ["libv4l-dev", "libusb-1.0-0-dev"],
 }
 
 DEPS_DNF = {
     "libusb": ["libusb1-devel"],
     "cups": ["cups-devel"],
     "gstreamer": ["gstreamer1-devel", "gstreamer1-plugins-base-devel"],
-    "ffmpeg": ["ffmpeg-free-devel", "libv4l-devel"],
+    "camera": ["libv4l-devel", "libusbx-devel"],
 }
 
 
@@ -2890,6 +3180,9 @@ def build_android(src, abi, api_level, jobs, profile, enable_channels=None,
               "WITH_SERVER=ON is preserved.")
         profile = "minimal"
 
+    if (api_level < 24 and channels_enabled and PROFILE_SIDES[profile][0]
+            and "rdpecam" not in _norm_set(disable_channels)):
+        raise SystemExit("Android Camera2 needs --api-level 24 or newer, or --disable-channel rdpecam")
     # host_os="Android" makes resolve_channels() drop the Linux-only
     # device channels (serial, parallel) - upstream does the same.
     opts = cmake_options_for(profile, host_os="Android",
@@ -2904,7 +3197,7 @@ def build_android(src, abi, api_level, jobs, profile, enable_channels=None,
     opts += [
         "-DWITH_X11=OFF", "-DWITH_WAYLAND=OFF",
         "-DWITH_PULSE=OFF", "-DWITH_ALSA=OFF",
-        "-DWITH_CUPS=OFF", "-DWITH_PCSC=OFF",
+        "-DWITH_KRB5=OFF",
         # No cairo in the NDK; and winpr's Android unicode backend goes
         # through JNI, which a non-Java host (Python) can't provide.
         "-DWITH_CAIRO=OFF",
@@ -2924,6 +3217,7 @@ def build_android(src, abi, api_level, jobs, profile, enable_channels=None,
     opts = dedupe_defines(opts + extra)
     extra = []
 
+    opts = available_channel_options(src, opts)
     cfg = [
         "cmake", "-S", src, "-B", build_dir,
         "-DCMAKE_TOOLCHAIN_FILE={0}".format(toolchain),
@@ -2943,9 +3237,7 @@ def build_android(src, abi, api_level, jobs, profile, enable_channels=None,
     ] + opts + extra + ["-G", "Ninja"]
     require_tools(["cmake", "ninja"])
     run(cfg, env=deps_env(deps_prefix, cross=True))
-    if channels_enabled:
-        verify_channel_cache(build_dir, expected_channel_cache(
-            profile, "Android", enable_channels, disable_channels))
+    verify_selected_channels(build_dir, opts, "Android", deps_prefix)
     if deps_media_available(deps_prefix):
         verify_media_cache(build_dir, deps_prefix)
     env = deps_env(deps_prefix, cross=True)
@@ -3103,6 +3395,7 @@ def build_ios(src, jobs, profile, enable_channels=None,
                                  "ios.cmake")
     if not os.path.isfile(toolchain):
         raise SystemExit("Missing iOS toolchain at {0}".format(toolchain))
+    patch_source_tree(src, "iOS", profile)
     print("[ios] toolchain: {0}  platform: {1}".format(toolchain,
                                                         ios_platform))
 
@@ -3198,6 +3491,7 @@ def build_ios(src, jobs, profile, enable_channels=None,
     opts = dedupe_defines(opts + extra)
     extra = []
 
+    opts = available_channel_options(src, opts)
     cfg = [
         "cmake", "-S", src, "-B", build_dir,
         "-DCMAKE_TOOLCHAIN_FILE={0}".format(toolchain),
@@ -3208,9 +3502,7 @@ def build_ios(src, jobs, profile, enable_channels=None,
     run(cfg, env=env)
     if deps_media_available(deps_prefix):
         verify_media_cache(build_dir, deps_prefix)
-    if channels_enabled:
-        verify_channel_cache(build_dir, expected_channel_cache(
-            profile, "iOS", enable_channels, disable_channels))
+    verify_selected_channels(build_dir, opts, "iOS", deps_prefix)
     run(["cmake", "--build", build_dir, "--config", "Release",
          "--parallel", str(jobs)], env=env)
 
@@ -3635,10 +3927,10 @@ def main():
                    choices=("full", "client-only", "server-only", "minimal"),
                    default="full",
                    help="minimal: size-optimised libraries only (MinSizeRel, "
-                        "stripped, no media deps, no executables). full: "
+                        "stripped, standard edition by default). full: "
                         "feature-complete (Release, FFmpeg/OpenH264/libusb, "
                         "all channels, executables, proxy/sample; shadow "
-                        "on Linux). client-only/server-only: library-only "
+                        "on Linux and Windows). client-only/server-only: library-only "
                         "variants of minimal. Default: full.")
     p.add_argument("--enable-channel", action="append", default=[],
                    metavar="NAME",
@@ -3720,10 +4012,9 @@ def main():
                         "SIMULATORARM64 = arm64 simulator, "
                         "SIMULATOR64 = x86_64 simulator.")
     p.add_argument("--deps-prefix", metavar="DIR",
-                   help="Prefix produced by scripts/build_deps.py (FFmpeg, "
-                        "OpenH264, libusb). Enables WITH_FFMPEG/DSP_FFMPEG/"
-                        "SWSCALE/OPENH264 and the urbdrc (+ rdpecam on "
-                        "Linux) channels, and bundles those libraries into "
+                   help="Target prefix produced by scripts/build_deps.py. "
+                        "Detects media, camera, URI and USB support and "
+                        "bundles the runtime libraries into "
                         "pyfreerdpnative/_libs. 'auto' = build/deps/<label> if "
                         "it exists.")
     p.add_argument("--edition", choices=EDITIONS, default=None,
@@ -3829,6 +4120,7 @@ def main():
             # NB: --abi is the *library* build's single-ABI switch and
             # defaults to arm64-v8a; the APK uses --apk-abis so it does not
             # silently end up single-architecture.
+            patch_source_tree(src, "Android-app", "full")
             build_android_apk(src, args.jobs,
                               abis=parse_apk_abis(args.apk_abis),
                               release_props={"VERSION_NAME": args.ref},
@@ -3850,7 +4142,7 @@ def main():
         args.edition = "standard"
     needs_deps = args.edition != "standard" or (
         platform.system() == "Windows" and args.target == "host")
-    if args.deps_prefix is None and needs_deps:
+    if args.deps_prefix is None and (needs_deps or host_os in ("Linux", "Android", "iOS")):
         args.deps_prefix = "auto"
     if args.no_deps:
         args.deps_prefix = None
@@ -3874,8 +4166,8 @@ def main():
                 "openh264={3})".format(deps_prefix, args.edition, have_ff, have_oh))
     if deps_prefix:
         print("[pyfreerdpnative-build] deps prefix: {0}".format(deps_prefix))
-        args.enable_channel = list(args.enable_channel) + media_channels(
-            deps_prefix, host_os, args.target)
+    args.enable_channel = enabled_channels(args.profile, host_os, deps_prefix,
+                                           args.enable_channel, args.disable_channel)
     if args.list_channels:
         print(format_channel_table(args.profile, host_os,
                                    args.enable_channel, args.disable_channel))
@@ -3929,7 +4221,9 @@ def main():
         out = install_into_package(
             artifacts, arch=args.arch, deps_prefix=deps_prefix,
             compact=(args.profile != "full"),
-            krb5_libdir=getattr(build_host, "krb5_libdir", None))
+            krb5_libdir=getattr(build_host, "krb5_libdir", None),
+            smartcard=channels_enabled and any(
+                name == "smartcard" and client for name, on, client, server in rows))
         if args.with_executables:
             staged = stage_executables(
                 [prefix] + ([deps_prefix] if deps_prefix else []),

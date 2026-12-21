@@ -60,7 +60,7 @@ on:
       freerdp_ref:
         description: "FreeRDP git ref (tag/branch/sha) to build"
         required: false
-        default: "3.33.1"
+        default: "3.35.0"
       profiles:
         description: "Which build profiles to produce"
         required: false
@@ -159,7 +159,7 @@ env:
   # Keep Python's own output in order with cmake's in the job log.
   PYTHONUNBUFFERED: "1"
   # Defaults for non-dispatch triggers. Dispatch inputs override below.
-  FREERDP_REF: ${{ inputs.freerdp_ref || '3.33.1' }}
+  FREERDP_REF: ${{ inputs.freerdp_ref || '3.35.0' }}
   PROFILES: ${{ inputs.profiles || 'both' }}
   EDITIONS: ${{ inputs.editions || 'all' }}
   # Default (non-dispatch triggers, and the ticked box) is to build it.
@@ -342,7 +342,7 @@ jobs:
           # Fails fast (with an explanation) if scripts/ is stale relative to
           # this workflow, instead of dying deep inside a CMake configure.
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 43
+            python scripts/$s.py --require-version 44
           done
 
       # ---- dependencies ---------------------------------------------------
@@ -400,10 +400,13 @@ jobs:
           pm_install epel-release || true
           pm_install \
             cmake ninja-build git pkgconfig patchelf \
+            cups-devel pcsc-lite-devel opensc kernel-headers libusbx-devel \
+            glib2-devel json-glib-devel libuuid-devel \
             openssl-devel zlib-devel krb5-devel libicu-devel \
             alsa-lib-devel libpng-devel libjpeg-turbo-devel cairo-devel || {
             echo "::error::required build packages could not be installed after 4 attempts (repository unreachable?)"
             exit 1; }
+          python -m pip install "meson>=1.2" "ninja>=1.11"
           # cJSON is not in the base repos of every image; FreeRDP falls back
           # to its bundled copy when it is missing.
           pm_install cjson-devel || echo "::notice::cjson-devel unavailable; FreeRDP will use its bundled cJSON"
@@ -419,6 +422,8 @@ jobs:
             for pc in wayland-client wayland-cursor x11; do
               pkg-config --exists "$pc" || echo "::warning::$pc not available in this image"
             done
+            pm_install pipewire-devel libei-devel pam-devel || \
+              echo "::notice::Mutter development files not available on this image"
             # GTK/WebKit (the wlfreerdp/GTK bits) and SDL are optional here.
             pm_install gtk3-devel SDL2-devel SDL2_ttf-devel || \
               echo "::notice::optional GUI packages unavailable in this image"
@@ -451,6 +456,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build git pkg-config patchelf \
             libssl-dev zlib1g-dev libkrb5-dev libcjson-dev libicu-dev \
+            libcups2-dev libpcsclite-dev opensc-pkcs11 libv4l-dev libusb-1.0-0-dev linux-libc-dev \
+            libglib2.0-dev libjson-glib-dev uuid-dev meson \
             libasound2-dev libpng-dev libjpeg-dev libcairo2-dev
           if [ "${{ matrix.profile }}" = "full" ]; then
             # GUI clients, media dependency builds, camera/USB, loopback test.
@@ -460,7 +467,9 @@ jobs:
               libxkbfile-dev libxkbcommon-dev \
               libwayland-dev wayland-protocols libpixman-1-dev \
               libgtk-3-dev libwebkit2gtk-4.1-dev \
-              nasm libudev-dev libv4l-dev xvfb
+              nasm libudev-dev libsystemd-dev libpam0g-dev xvfb xauth
+            sudo apt-get install -y --no-install-recommends libpipewire-0.3-dev libei-dev || \
+              echo "::notice::Mutter development files not available on this image"
             # Optional: the sdl-freerdp client. SDL3 where the distro has it
             # (Ubuntu 25.04+), otherwise FreeRDP's deprecated SDL2 client.
             # Never fail the build over these - the client is a bonus.
@@ -475,7 +484,7 @@ jobs:
             case "$ch" in
               urbdrc)  extra="$extra libusb-1.0-0-dev" ;;
               printer) extra="$extra libcups2-dev" ;;
-              rdpecam) extra="$extra libavcodec-dev libavutil-dev libswscale-dev libv4l-dev" ;;
+              rdpecam) extra="$extra libusb-1.0-0-dev libv4l-dev" ;;
               tsmf)    extra="$extra libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev" ;;
             esac
           done
@@ -530,7 +539,7 @@ jobs:
           # packages are installed one by one so a failure names the package,
           # and the optional GUI ones are allowed to be missing.
           brew update >/dev/null 2>&1 || echo "::notice::brew update failed; using the image's formulae"
-          for pkg in cmake ninja pkg-config openssl@3 libpng jpeg-turbo; do
+          for pkg in cmake ninja pkg-config openssl@3 libpng jpeg-turbo krb5 uriparser opensc cjson; do
             brew list --versions "$pkg" >/dev/null 2>&1 || brew install "$pkg" \
               || { echo "::error::brew install $pkg failed on $(uname -m)"; exit 1; }
           done
@@ -584,20 +593,18 @@ jobs:
           esac
           echo "abi=$abi" >> "$GITHUB_OUTPUT"
 
-      # The standard edition needs no built dependencies on Linux/macOS
-      # (system OpenSSL); on Windows every edition takes OpenSSL/zlib/cJSON
-      # from vcpkg. The media editions build FFmpeg/OpenH264/libusb (+ SDL3
-      # on Windows for the full profile).
+      # Linux builds uriparser and sso-mib in every edition. Windows uses
+      # vcpkg, and macOS takes its standard dependencies from Homebrew.
       - name: Cache dependency prefix
         id: deps-cache
-        if: matrix.edition != 'standard' || runner.os == 'Windows'
+        if: matrix.edition != 'standard' || runner.os != 'macOS'
         uses: actions/cache@v6
         with:
           path: build/deps/${{ steps.deps.outputs.label }}-${{ matrix.edition }}
           key: deps-v3-${{ matrix.edition }}-${{ matrix.profile }}-${{ steps.deps.outputs.label }}${{ steps.deps.outputs.abi && format('-{0}', steps.deps.outputs.abi) || '' }}-${{ hashFiles('scripts/build_deps.py', 'scripts/vcpkg.json') }}
 
       - name: Build dependencies (${{ matrix.edition }})
-        if: (matrix.edition != 'standard' || runner.os == 'Windows') && steps.deps-cache.outputs.cache-hit != 'true'
+        if: (matrix.edition != 'standard' || runner.os != 'macOS') && steps.deps-cache.outputs.cache-hit != 'true'
         shell: bash
         env:
           VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
@@ -677,9 +684,8 @@ jobs:
           elif [ "$RUNNER_OS" = "Windows" ]; then jobs=$NUMBER_OF_PROCESSORS;
           else jobs=$(nproc); fi
           if [ -n "${{ matrix.win_arch }}" ]; then args="$args --arch ${{ matrix.win_arch }}"; fi
-          # media editions take their libraries from the deps prefix; on
-          # Windows the standard edition also uses it (OpenSSL/zlib/cJSON).
-          if [ "${{ matrix.edition }}" != "standard" ] || [ "$RUNNER_OS" = "Windows" ]; then
+          # Linux and Windows also use a prefix for the standard edition.
+          if [ "${{ matrix.edition }}" != "standard" ] || [ "$RUNNER_OS" != "macOS" ]; then
             args="$args --deps-prefix build/deps/${{ steps.deps.outputs.label }}-${{ matrix.edition }}"
           fi
           # Windows shadow is on by default in the full profile; only pass a
@@ -783,16 +789,11 @@ jobs:
             extra="$extra --executables"
             if [ "$RUNNER_OS" = "Linux" ]; then extra="$extra --loopback"; fi
           fi
-          # Kerberos: Linux -> krb5 backend must be live; Windows -> native
-          # SSPI; macOS -> compiled out (FreeRDP rejects Apple's shim and
-          # upstream CI builds macOS with WITH_KRB5=OFF; Homebrew MIT krb5 is
-          # opt-in via build_freerdp.py --with-krb5).
-          case "$RUNNER_OS" in
-            Linux|Windows) extra="$extra --kerberos on" ;;
-            macOS)         extra="$extra --kerberos off" ;;
-          esac
-          # GitHub runners expose no USB bus; the libusb library test still
-          # runs, only the device enumeration is allowed to report none.
+          # Native SSPI on Windows, MIT krb5 on both Unix desktops.
+          extra="$extra --kerberos on --require-modules"
+          if [ "$RUNNER_OS" = "Linux" ] && [ ! -d /dev/bus/usb ]; then
+            extra="$extra --no-usb"  # the staged library is still checked
+          fi
           python scripts/validate_build.py --profile "${{ matrix.profile }}" $extra
 
       # ---- package + upload -----------------------------------------------
@@ -835,10 +836,9 @@ jobs:
               media)    echo "Media:        FFmpeg + OpenH264 (H.264 encode/decode, AAC/Opus DSP, swscale), libusb (urbdrc, camera)" ;;
             esac
             case "$RUNNER_OS" in
-              Linux)   if [ "${{ matrix.profile }}" = "full" ]; then echo "Kerberos:     MIT krb5, bundled (libkrb5, libk5crypto, libcom_err, libkrb5support)";
-                       else echo "Kerberos:     MIT krb5 via the system krb5 libraries (installed by default on mainstream distros)"; fi ;;
-              Windows) echo "Kerberos:     native Windows SSPI (secur32)" ;;
-              macOS)   echo "Kerberos:     not built (upstream: unsupported on macOS; opt-in with --with-krb5 + Homebrew krb5)" ;;
+              Linux)   echo "Bundled: MIT krb5, uriparser, sso-mib, PC/SC, OpenSC and CUPS" ;;
+              Windows) echo "Native SSPI, WinSCard and spooler. Bundled uriparser." ;;
+              macOS)   echo "Bundled: MIT krb5, uriparser and OpenSC. System PC/SC and CUPS." ;;
             esac
             echo
             echo "Files (libraries and executables together):"
@@ -1087,7 +1087,7 @@ jobs:
           # Fails fast (with an explanation) if scripts/ is stale relative to
           # this workflow, instead of dying deep inside a CMake configure.
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 43
+            python scripts/$s.py --require-version 44
           done
 
       - name: Install host tools
@@ -1257,11 +1257,11 @@ jobs:
           # aFreeRDP APK. With ANDROID_UNIQUE_SONAMES=yes they carry a
           # "-pyfrdp" suffix; otherwise their original names.
           sfx=""; [ "${ANDROID_UNIQUE_SONAMES:-no}" = "yes" ] && sfx="-pyfrdp"
-          for f in libcrypto libssl libcjson libc++_shared; do
+          for f in libcrypto libssl libcjson liburiparser libc++_shared; do
             [ -f "$d/$f$sfx.so" ] || { echo "::error::$f$sfx.so missing from $d"; exit 1; }
           done
           case "${{ matrix.edition }}" in
-            ffmpeg|media)  for f in libavcodec libavutil libswresample; do
+            ffmpeg|media)  for f in libavcodec libavutil libavformat libswscale libswresample; do
                              ls $d/$f$sfx.so >/dev/null 2>&1 || { echo "::error::$f$sfx.so missing"; exit 1; }; done ;;
           esac
           case "${{ matrix.edition }}" in
@@ -1269,7 +1269,7 @@ jobs:
           esac
           if [ -n "$sfx" ]; then
             for lib in $d/libfreerdp3.so $d/libwinpr3.so $d/libfreerdp-client3.so; do
-              if $readelf -d "$lib" | grep -E "NEEDED.*\[(libcrypto|libssl|libcjson|libav[a-z]*|libopenh264|libc\+\+_shared)\.so\]"; then
+              if $readelf -d "$lib" | grep -E "NEEDED.*\[(libcrypto|libssl|libcjson|liburiparser|libav[a-z]*|libopenh264|libc\+\+_shared)\.so\]"; then
                 echo "::error::$(basename $lib) still needs a generic vendor soname"; exit 1
               fi
             done
@@ -1376,8 +1376,10 @@ jobs:
           cli = ctypes.CDLL(os.path.join(libs, 'freerdp-client3.dll'))
           fn = cli.freerdp_channels_load_static_addin_entry
           fn.restype = ctypes.c_void_p; fn.argtypes = [ctypes.c_char_p]*3 + [ctypes.c_uint32]
-          for ch, flags in (('cliprdr', 0x9000), ('rdpgfx', 0x2000), ('drive', 0x4000)):
+          for ch, flags in (('cliprdr', 0x9000), ('rdpgfx', 0x2000), ('rdpeci', 0x2000), ('rdpemsc', 0x2000), ('printer', 0x4000), ('drive', 0x4000)):
               assert fn(ch.encode(), None, None, flags), ch; print('client channel ok:', ch)
+          if glob.glob(os.path.join(libs, 'avformat*.dll')):
+              assert fn(b'rdpecam', b'movie', None, 0x2000), 'rdpecam/movie'
           winpr = ctypes.WinDLL(os.path.join(libs, 'winpr3.dll'))   # SEC_ENTRY = __stdcall
           class Pkg(ctypes.Structure):
               _fields_ = [('fCapabilities', ctypes.c_uint32), ('wVersion', ctypes.c_uint16), ('wRPCID', ctypes.c_uint16), ('cbMaxToken', ctypes.c_uint32), ('Name', ctypes.c_char_p), ('Comment', ctypes.c_char_p)]
@@ -1461,7 +1463,7 @@ jobs:
           # Fails fast (with an explanation) if scripts/ is stale relative to
           # this workflow, instead of dying deep inside a CMake configure.
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 43
+            python scripts/$s.py --require-version 44
           done
 
       - name: Install host tools
@@ -1587,7 +1589,7 @@ jobs:
             echo "Repo commit:  $GITHUB_SHA"
             echo "Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo
-            echo "Link order: freerdp-client3 / freerdp-server3, freerdp3, winpr3, openh264, avcodec, avformat, swscale, swresample, avutil, ssl, crypto, (libc++)"
+            echo "Link order: freerdp-client3 / freerdp-server3, freerdp3, winpr3, openh264, avcodec, avformat, swscale, swresample, avutil, uriparser, cjson, ssl, crypto, (libc++, AVFoundation, CoreMedia, CoreVideo, VideoToolbox)"
             echo "Frameworks: Foundation, Security, CoreFoundation, SystemConfiguration"
           } > pyfreerdpnative/_libs/ios/${{ matrix.platform }}/BUILD-INFO.txt
           mkdir -p "out/$name"
@@ -1646,7 +1648,7 @@ jobs:
         shell: bash
         run: |
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 43
+            python scripts/$s.py --require-version 44
           done
       - uses: actions/setup-java@v5
         with:
@@ -1785,7 +1787,7 @@ jobs:
         shell: bash
         run: |
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 43
+            python scripts/$s.py --require-version 44
           done
       - name: Show toolchain
         run: |
@@ -1872,7 +1874,7 @@ jobs:
         shell: bash
         run: |
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 43
+            python scripts/$s.py --require-version 44
           done
 
       - name: Check the packaging script is the expected version
@@ -2260,7 +2262,7 @@ jobs:
               (cd "$d" && zip -qr "../../release/$name.zip" .)
             elif { has_app=false; for a in "$d"/*.app "$d"/*/*.app; do [ -d "$a" ] && has_app=true; done; $has_app; }; then
               # the iFreeRDP .app is a directory tree: ship it as one zip
-              # (e.g. ifreerdp-3.33.1-OS64.zip), unsigned unless --sign-ios-app
+              # (e.g. ifreerdp-3.35.0-OS64.zip), unsigned unless --sign-ios-app
               (cd "$d" && zip -qr --symlinks "../../release/$name.zip" .)
             else
               # wheels, sdists, the aFreeRDP .apk files: already plain files

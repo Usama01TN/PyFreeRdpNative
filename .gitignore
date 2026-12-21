@@ -8,7 +8,7 @@ __pycache__/
 *$py.class
 
 # Native libraries staged into the package
-pyfreerdp/_libs/
+pyfreerdpnative/_libs/
 
 # Test / coverage
 .pytest_cache/

@@ -69,12 +69,11 @@ every later field of large structs like `rdpContext` and `rdpSettings`:
 - **`sizeof()` in array bounds** (`WCHAR applicationID[520 / sizeof(WCHAR)]`) is
   evaluated at generation time.
 
-The check: a C program compiled against the same headers prints `sizeof`
-and `offsetof` for every nameable struct, and the generated `ctypes.sizeof`
-must equal it. For FreeRDP 3.33.0 on x86-64: **884 / 884** - every struct and union of the
-bindings that C can name, compiled against all public headers (3.32.2: 767 / 767). Types are emitted
-symbolically (`ctypes.c_long`, not a fixed width), so Windows LLP64 resolves
-correctly at import time.
+To verify a layout against a target ABI, compile a C program with the same
+headers and compare `sizeof` and `offsetof` with the corresponding ctypes
+sizes and field offsets. The FreeRDP 3.35.0 mirror defines 931 concrete
+struct and union layouts. Symbolic types such as `ctypes.c_long` resolve to
+the native width when Python imports them.
 
 ### The header mirror
 

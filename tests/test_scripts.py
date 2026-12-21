@@ -407,3 +407,129 @@ def test_every_package_entry_is_generated_or_declared_handwritten():
     for entry in gen_bindings.HANDWRITTEN:
         if entry != "_libs":  # data, created by the build
             assert os.path.exists(os.path.join(pkg, entry)), "HANDWRITTEN lists a missing " + entry
+
+
+def _target_prefix(tmp_path, *modules):
+    pc = tmp_path / "lib" / "pkgconfig"
+    pc.mkdir(parents=True)
+    for module in modules:
+        (pc / (module + ".pc")).touch()
+    return str(tmp_path)
+
+
+@pytest.mark.parametrize("target,backend", [
+    ("Darwin", "avfoundation"), ("iOS", "avfoundation"), ("Android", "android"),
+])
+def test_native_camera_backends_do_not_need_host_codecs(monkeypatch, target, backend):
+    b = _build_script()
+    monkeypatch.setattr(b, "_pkg_config_has", lambda module: True)
+    assert b.camera_backends(None, target) == [backend]
+    opts = b.cmake_options_for("minimal", target)
+    assert "-DCHANNEL_RDPECAM_CLIENT=ON" in opts
+    assert "-DCHANNEL_RDPECAM_SERVER=ON" in opts
+    assert "-DWITH_RDPECAM_GSTREAMER=OFF" in opts
+    assert "-DWITH_RDPECAM_MOVIE=OFF" in opts
+    assert "-DCHANNEL_RDACCESS_CLIENT=ON" in opts
+    if target != "Darwin":
+        assert "-DWITH_PCSC=OFF" in opts
+        assert "-DWITH_CUPS=OFF" in opts
+
+
+def test_linux_channels_and_optional_backends(tmp_path, monkeypatch):
+    b = _build_script()
+    prefix = _target_prefix(tmp_path, "libusb-1.0", "liburiparser", "sso-mib",
+                            "libavcodec", "libavformat", "libavutil", "libswscale")
+    isfile = b.os.path.isfile
+    monkeypatch.setattr(b.os.path, "isfile", lambda path:
+                        str(path).startswith("/usr/include/linux/") or isfile(path))
+    monkeypatch.setattr(b, "_pkg_config_has", lambda module: False)
+    assert b.camera_backends(prefix, "Linux") == ["v4l", "movie"]
+    opts = b.cmake_options_for("minimal", "Linux", deps_prefix=prefix)
+    for channel in ("RDPECAM", "RDPECI", "RDACCESS", "RDPEMSC", "URBDRC"):
+        assert "-DCHANNEL_" + channel + "_CLIENT=ON" in opts
+    for name in ("SSO_MIB", "URIPARSER", "CUPS", "PCSC", "SMARTCARD_PCSC",
+                 "PKCS11", "OSS", "RDPECAM_MOVIE"):
+        assert "-DWITH_" + name + "=ON" in opts
+    off = b.cmake_options_for("minimal", "Linux", deps_prefix=prefix,
+                              disable_channels=["rdpecam", "rdeci", "printer", "smartcard"])
+    assert "-DCHANNEL_RDPECAM_CLIENT=ON" not in off
+    assert "-DCHANNEL_RDPECI_CLIENT=ON" not in off
+    assert "-DWITH_CUPS=OFF" in off and "-DWITH_PCSC=OFF" in off
+    assert "-DCHANNEL_RDPECAM_CLIENT=ON" not in b.cmake_options_for(
+        "minimal", "Linux", deps_prefix=prefix, channels_enabled=False)
+
+
+def test_windows_camera_requires_a_usable_source(tmp_path, monkeypatch):
+    b = _build_script()
+    monkeypatch.setattr(b, "_pkg_config_has", lambda module: True)
+    opts = b.cmake_options_for("minimal", "Windows")
+    assert "-DCHANNEL_RDPECAM_CLIENT=ON" not in opts
+    assert "-DCHANNEL_RDPECAM_SERVER=ON" in opts
+    assert "-DCHANNEL_RDACCESS_CLIENT=ON" not in opts
+    assert "-DWITH_CLIPRDR_FILE_WIN32=ON" in opts
+    with pytest.raises(SystemExit, match="rdpecam client needs"):
+        b.cmake_options_for("minimal", "Windows", enable_channels=["rdpecam"])
+    prefix = _target_prefix(tmp_path, "libavcodec", "libavformat", "libavutil", "libswscale")
+    opts = b.cmake_options_for("minimal", "Windows", deps_prefix=prefix)
+    assert "-DCHANNEL_RDPECAM_CLIENT=ON" in opts and "-DWITH_RDPECAM_MOVIE=ON" in opts
+    assert "-DCHANNEL_RDPECI_CLIENT=ON" in opts and "-DCHANNEL_RDPEMSC_CLIENT=ON" in opts
+
+
+def test_optional_features_follow_profile_and_dependency_checks(monkeypatch):
+    b = _build_script()
+    monkeypatch.setattr(b, "_pkg_config_has", lambda module: module != "avm")
+    opts = b.profile_options("full", "Linux", sdl="sdl3")
+    for feature in ("SHADOW_MUTTER", "GFX_AV2", "DAV2D", "SDL_AUDIO", "RDPEUDP", "RDPEUDP_SERVER"):
+        assert "-DWITH_" + feature + "=ON" in opts
+    monkeypatch.setattr(b, "_pkg_config_has", lambda module: module == "avm")
+    assert "-DWITH_AVM=ON" in b.profile_options("full", "Darwin")
+    monkeypatch.setattr(b, "_pkg_config_has", lambda module: False)
+    opts = b.profile_options("full", "Linux", sdl="sdl2")
+    for feature in ("SHADOW_MUTTER", "GFX_AV2", "SDL_AUDIO"):
+        assert "-DWITH_" + feature + "=ON" not in opts
+    opts = b.cmake_options_for("server-only", "Windows")
+    assert "-DCHANNEL_RDPECAM_SERVER=ON" in opts
+    assert "-DCHANNEL_RDPECAM_CLIENT=ON" not in opts
+
+
+def test_channel_availability_preserves_older_server(tmp_path):
+    b = _build_script()
+    opts = b.cmake_options_for("minimal", "Linux", enable_channels=["rdeci"])
+    opts = b.available_channel_options(str(tmp_path), opts)
+    assert "-DCHANNEL_RDPEMSC_SERVER=ON" in opts
+    for name in ("RDPEMSC", "RDPECI", "RDACCESS"):
+        assert "-DCHANNEL_" + name + "_CLIENT=ON" not in opts
+
+
+def test_runtime_loaded_smartcard_modules(tmp_path):
+    b = _build_script()
+    out = tmp_path / "_libs"
+    out.mkdir()
+    lib = tmp_path / "lib"
+    (lib / "pkcs11").mkdir(parents=True)
+    for name in ("libpcsclite.so.1", "libpcsclite_real.so.1", "pkcs11/opensc-pkcs11.so"):
+        (lib / name).write_bytes(b"provider")
+    b.stage_smartcard_modules(str(out), "Linux", [str(lib)])
+    assert sorted(p.name for p in out.iterdir()) == [
+        "libpcsclite.so.1", "libpcsclite_real.so.1", "opensc-pkcs11.so"]
+
+
+def test_gstreamer_capture_requires_complete_target_sdk(tmp_path, monkeypatch):
+    b = _build_script()
+    monkeypatch.setattr(b, "_pkg_config_has", lambda module: False)
+    prefix = _target_prefix(tmp_path, "gstreamer-1.0", "gstreamer-app-1.0")
+    assert b.camera_backends(prefix, "Windows") == []
+    (tmp_path / "lib" / "pkgconfig" / "gstreamer-video-1.0.pc").touch()
+    opts = b.cmake_options_for("minimal", "Windows", deps_prefix=prefix)
+    assert "-DCHANNEL_RDPECAM_CLIENT=ON" in opts
+    assert "-DWITH_RDPECAM_GSTREAMER=ON" in opts
+    assert "-DWITH_RDPECAM_MOVIE=OFF" in opts
+
+
+def test_missing_transitive_dependency_fails_packaging(tmp_path, monkeypatch):
+    b = _build_script()
+    (tmp_path / "opensc-pkcs11.so").write_bytes(b"\x7fELF")
+    monkeypatch.setattr(b.subprocess, "check_output",
+                        lambda *args, **kwargs: b"\tlibmissing.so.1 => not found\n")
+    with pytest.raises(SystemExit, match="libmissing"):
+        b.vendor_linux_system_libs(str(tmp_path))

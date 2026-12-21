@@ -17,93 +17,14 @@ echo "[before_all_macos] arch=$(uname -m)"
 # freerdp` because (a) we want a controlled version and (b) we want to
 # disable the optional codec deps, which the homebrew formula enables.
 brew update >/dev/null
-brew install cmake ninja openssl@3 libpng jpeg-turbo
+brew install cmake ninja pkg-config openssl@3 libpng jpeg-turbo krb5 uriparser opensc cjson
 
 # Locate openssl@3 so cmake can find it. Apple Silicon brew uses
 # /opt/homebrew, Intel uses /usr/local.
 OPENSSL_PREFIX="$(brew --prefix openssl@3)"
 echo "[before_all_macos] OPENSSL_PREFIX=${OPENSSL_PREFIX}"
 
-# --- 2. Resolve FreeRDP version --------------------------------------------
-
-if [ -x "${PROJECT_DIR}/.github/cibw-scripts/get_freerdp_version.sh" ]; then
-  FREERDP_VERSION=$("${PROJECT_DIR}/.github/cibw-scripts/get_freerdp_version.sh")
-else
-  FREERDP_VERSION="${PYFREERDP_FREERDP_REF:-3.31.1}"
-fi
-echo "[before_all_macos] FREERDP_VERSION=${FREERDP_VERSION}"
-
-# --- 3. Clone + build FreeRDP ----------------------------------------------
-
-WORK_DIR="$(mktemp -d /tmp/freerdp-build-XXXXXX)"
-trap 'rm -rf "${WORK_DIR}"' EXIT
-
-cd "${WORK_DIR}"
-git clone --depth=1 --branch="${FREERDP_VERSION}" \
-  https://github.com/FreeRDP/FreeRDP.git
-
-cd FreeRDP
-mkdir build && cd build
-
-# CMAKE_OSX_DEPLOYMENT_TARGET=11.0 - matches what cibuildwheel sets for
-# the wheel itself (MACOSX_DEPLOYMENT_TARGET in the env). Anything older
-# won't have the BSDish APIs FreeRDP uses.
-#
-# CMAKE_INSTALL_NAME_DIR=@rpath - embeds @rpath into the dylib's install
-# names. delocate rewrites these at wheel-bundling time. Without this
-# flag, the dylib would have an absolute path baked in and delocate
-# would have to do extra rewriting.
-cmake .. \
-  -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_INSTALL_PREFIX=/tmp/freerdp-prefix \
-  -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
-  -DCMAKE_INSTALL_NAME_DIR=@rpath \
-  -DBUILD_SHARED_LIBS=ON \
-  -DOPENSSL_ROOT_DIR="${OPENSSL_PREFIX}" \
-  -DWITH_MANPAGES=OFF \
-  -DWITH_SAMPLE=OFF \
-  -DWITH_OPENSSL=ON \
-  -DWITH_CLIENT=ON \
-  -DWITH_CLIENT_COMMON=ON \
-  -DWITH_SERVER=ON \
-  -DWITH_SHADOW=OFF \
-  -DWITH_PROXY=OFF \
-  -DWITH_X11=OFF \
-  -DWITH_WAYLAND=OFF \
-  -DWITH_ALSA=OFF \
-  -DWITH_FFMPEG=OFF \
-  -DWITH_OPENH264=OFF \
-  -DWITH_GSTREAMER_1_0=OFF \
-  -DWITH_CUPS=OFF \
-  -DWITH_PCSC=OFF
-
-ninja -j"$(sysctl -n hw.ncpu)"
-ninja install
-
-# --- 4. Stage artifacts into pyfreerdpnative/_libs/ ------------------------------
-
-mkdir -p "${LIBS_DIR}"
-
-for pat in libfreerdp-client3 libfreerdp-server3 libfreerdp3 libwinpr3; do
-  for f in /tmp/freerdp-prefix/lib/${pat}*.dylib; do
-    if [ -e "${f}" ]; then
-      cp -P "${f}" "${LIBS_DIR}/"
-      echo "[before_all_macos] staged $(basename ${f})"
-    fi
-  done
-done
-
-if ! ls "${LIBS_DIR}"/libfreerdp-client3*.dylib >/dev/null 2>&1; then
-  echo "::error::libfreerdp-client3 was not built/installed correctly"
-  ls -la /tmp/freerdp-prefix/lib 2>/dev/null || true
-  exit 1
-fi
-
-# delocate inspects DYLD_LIBRARY_PATH to find dependent dylibs at
-# wheel-repair time. Append our prefix.
-echo "DYLD_LIBRARY_PATH=/tmp/freerdp-prefix/lib:${DYLD_LIBRARY_PATH:-}" \
-  >> "${GITHUB_ENV:-/dev/null}" || true
-
-echo "[before_all_macos] complete"
-ls -la "${LIBS_DIR}/"
+ref=$(bash "$PROJECT_DIR/.github/cibw-scripts/get_freerdp_version.sh")
+export OPENSSL_ROOT_DIR="$OPENSSL_PREFIX"
+python3 "$PROJECT_DIR/scripts/build_freerdp.py" --target host --ref "$ref" \
+  --profile minimal --edition standard --prefix /tmp/freerdp-prefix
