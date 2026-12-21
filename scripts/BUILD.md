@@ -121,9 +121,9 @@ In CI both run as the `android-apk` and `ios-app` jobs, controlled by the
 
 ## Editions (media stack)
 
-Every platform x architecture is built in four editions, selected with
-`--edition` on both `build_deps.py` and `build_freerdp.py` (workflow input
-`editions: all|standard|ffmpeg|openh264|media`):
+Pass the same `--edition` to `build_deps.py` and `build_freerdp.py`. The
+workflow's `editions` input accepts any single edition below. Its default
+`all` keeps the original four editions and excludes `media-gpl`.
 
 | Edition | Media dependencies | H.264 | Audio DSP | Camera client sources |
 |---|---|---|---|---|
@@ -131,6 +131,7 @@ Every platform x architecture is built in four editions, selected with
 | `ffmpeg` | FFmpeg + libusb | FFmpeg decode | + AAC, Opus | Native + movie |
 | `openh264` | OpenH264 + libusb | Encode and decode | Built-in | Native |
 | `media` | FFmpeg with OpenH264 + libusb | Encode and decode | + AAC, Opus | Native + movie |
+| `media-gpl` | GPL FFmpeg + x264 + OpenH264 + libusb | x264 software encode, native/OpenH264/FFmpeg decode | + AAC, Opus | Native + movie |
 
 See [Channels](#channels) for native sources and platform exceptions.
 USB device redirection requires libusb in the target prefix and is skipped on iOS.
@@ -142,6 +143,41 @@ context but no encoder and round-trips MJPEG + AAC; for `openh264` it encodes
 with `h264enc` and decodes with `h264dec`; for `media` it does both.
 
 Artifacts are named `freerdp-<ref>-<platform>-<profile>-<edition>`.
+
+### Building with x264
+
+Select **media-gpl** under **editions** in a manual **build-freerdp** run.
+For a local desktop build, start with a clean staging directory and run
+the following commands from the repository root.
+
+```sh
+python scripts/build_deps.py --profile full --edition media-gpl
+python scripts/build_freerdp.py --profile full --edition media-gpl
+python scripts/validate_build.py --profile full --edition media-gpl --executables --require-modules
+```
+
+For libraries only, use `--profile minimal` throughout and omit `--executables`.
+Keep the edition-specific dependency prefix and save each completed `_libs`
+directory separately before switching editions. The build rejects mixed
+prefixes and staging directories.
+
+FreeRDP 3.35.0 uses its FFmpeg video backend for x264. The opt-in build
+selects `libx264` by name for software H.264 compression. Hardware requests
+and decoder selection follow FreeRDP's normal order. Desktop validation
+checks that FFmpeg registers the encoder, loads the staged x264 library
+and verifies an x264 keyframe produced through FreeRDP itself.
+
+| Platform | How the x264 edition is built |
+|---|---|
+| Linux and macOS | The source build verifies a pinned x264 archive and stages its shared library alongside FFmpeg. |
+| Windows | Use the default Windows 10+ target and dynamic CRT. The pinned vcpkg manifest adds `ffmpeg[gpl,x264]` and ships the x264 DLL. |
+| Android | Use the same `--target android --abi <abi>` for both build steps. Each NDK build stages `libx264.so` for its ABI. |
+| iOS | Use `--target ios --ios-platform OS64` for both steps. Device dylibs embed x264. With `--ios-static`, link the supplied `libx264.a` after `libavcodec.a`. The simulator remains standard-only. |
+
+Mobile builds keep FreeRDP's direct OpenH264 backend. The separate
+`android-apk` and `ios-app` upstream app builds do not consume editions.
+See [Publishing](../docs/PUBLISHING.md#publishing-the-x264-edition) for
+package names and distribution requirements.
 
 ## Two profiles, built independently
 
@@ -256,7 +292,7 @@ when building older checkouts and preserves available server implementations.
 | Android | Camera2, API 24+ | FFmpeg movie |
 | iOS | AVFoundation | FFmpeg movie |
 
-The movie backend plays a file. On Windows use the `media` or `ffmpeg`
+The movie backend plays a file. On Windows use the `media`, `media-gpl` or `ffmpeg`
 edition for file playback. Live capture requires a target GStreamer SDK
 with the core, app and video libraries and suitable runtime plugins. Place
 the SDK's pkg-config files in the target prefix. Desktop Linux can also
@@ -279,13 +315,14 @@ the tools does not start a service.
 
 ### Media
 
-* **OpenH264** is FreeRDP's H.264 encoder/decoder (`WITH_OPENH264`) and
-  FFmpeg's `libopenh264` encoder.
+* **OpenH264** provides FreeRDP's H.264 encoder/decoder (`WITH_OPENH264`)
+  and FFmpeg's `libopenh264` encoder on desktop.
+* **x264** is enabled only by `media-gpl`. It adds `--enable-gpl`,
+  `--enable-libx264` and `--enable-encoder=libx264` to the FFmpeg source build.
 * **FFmpeg** provides H.264/MJPEG decode, the AAC/Opus DSP path
   (`WITH_DSP_FFMPEG`), pixel conversion (`WITH_SWSCALE`) and the `ffmpeg` /
-  `ffprobe` tools. The build is LGPL-only and scoped to exactly the components
-  FreeRDP and the validation suite use (`FFMPEG_COMPONENTS` in
-  `build_deps.py`); add names there to extend it.
+  `ffprobe` tools. The `ffmpeg` and `media` builds stay LGPL. The source
+  build selects components via `FFMPEG_COMPONENTS` in `build_deps.py`.
 * **libusb** backs the `urbdrc` channel and `rdpecam`'s V4L backend.
 
 ## Per-platform notes

@@ -88,6 +88,13 @@ Every build variant is its own pip package. They all provide the same
 | `pyfreerdpnative-minimal` | minimal | none | libraries only, size-optimised (~4 MB) |
 | `pyfreerdpnative-ffmpeg` / `-openh264` / `-standard` | full | as named | |
 | `pyfreerdpnative-minimal-ffmpeg` / `-minimal-openh264` / `-minimal-media` | minimal | as named | |
+| `pyfreerdpnative-media-gpl` | full | FFmpeg + OpenH264 + x264 | Opt-in GPL build with software H.264 encoding |
+| `pyfreerdpnative-minimal-media-gpl` | minimal | FFmpeg + OpenH264 + x264 | Opt-in GPL build, libraries only |
+
+For x264, select `media-gpl` in the **editions** input of **build-freerdp**
+or follow the [local build instructions](scripts/BUILD.md#building-with-x264).
+The default `all` selection still builds the four original editions. The two
+x264 packages are available from a dedicated build once it succeeds.
 
 ### Platforms
 
@@ -235,5 +242,9 @@ with libraries from a different FreeRDP build.
 
 ## License
 
-Apache-2.0 for this project. FreeRDP is Apache-2.0; bundled FFmpeg is LGPL,
-OpenH264 is BSD (Cisco's binary licence does not apply — it is built from source).
+This project and FreeRDP use Apache-2.0. OpenH264 is built from source under
+its BSD license. The `ffmpeg` and `media` editions use LGPL builds of FFmpeg.
+The optional `media-gpl` edition includes x264 and GPL-enabled FFmpeg.
+Review [FFmpeg's licensing guidance](https://ffmpeg.org/legal.html) and
+[the distribution notes](docs/PUBLISHING.md#publishing-the-x264-edition)
+before redistributing those binaries.

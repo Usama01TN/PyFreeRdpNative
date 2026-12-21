@@ -11,6 +11,7 @@ Components (all pinned, all verified by SHA-256):
                       backend (channel rdpecam).
     OpenH264  2.x     FreeRDP's H.264 encoder/decoder (WITH_OPENH264) and
                       FFmpeg's libopenh264 encoder.
+    x264      0.165   Opt-in H.264 software encoder for media-gpl.
     FFmpeg    7.1.x   H.264 / MJPEG decode, the RDP audio codec set
                       (WITH_DSP_FFMPEG), pixel conversion (WITH_SWSCALE),
                       plus the ffmpeg / ffprobe executables.
@@ -22,7 +23,8 @@ Editions (--edition) decide which components are built:
                -> H.264/MJPEG decode, AAC/Opus DSP, swscale; no H.264 encoder
     openh264   OpenH264 + libusb
                -> H.264 encode + decode via OpenH264; no FFmpeg
-    media      FFmpeg (with libopenh264) + OpenH264 + libusb  (everything)
+    media      FFmpeg (with libopenh264) + OpenH264 + libusb
+    media-gpl  media plus FFmpeg GPL and the libx264 encoder (opt-in)
 
 The prefix label carries the edition: build/deps/<platform>-<edition>.
 
@@ -107,6 +109,12 @@ SOURCES = {
                "refs/tags/v{version}",
         "dirname": "cJSON-{version}",
     },
+    # Same x264 revision as the pinned Windows vcpkg port.
+    "x264": {
+        "version": "b35605ace3ddf7c1a5d67a2eb553f034aef41d55",
+        "url": "https://codeload.github.com/mirror/x264/tar.gz/{version}",
+        "dirname": "x264-{version}",
+    },
     "ffmpeg": {
         "version": "7.1.5",
         "url": "https://codeload.github.com/FFmpeg/FFmpeg/tar.gz/"
@@ -124,6 +132,8 @@ KNOWN_HASHES = {
     "cjson-1.7.18": "3aa806844a03442c00769b83e99970be70fbef03735ff898f4811dd03b9f5ee5",
     "libusb-1.0.30": "fea36f34f9156400209595e300840767ab1a385ede1dc7ee893015aea9c6dbaf",
     "openh264-2.6.0": "558544ad358283a7ab2930d69a9ceddf913f4a51ee9bf1bfb9e377322af81a69",
+    "x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55":
+        "cd71a7515b0e9a012e1ac9b1f8415bebcaf6fc97d4db32286642ac4c0fbe24f9",
     "ffmpeg-7.1.5": "e3963a50831c985933e1a625ed566ec4c7adb5c012c34fa9f84438e1d61bdacc",
 }
 
@@ -172,7 +182,7 @@ FFMPEG_COMPONENTS = {
 # ---------------------------------------------------------------------------
 
 # Must match BUILD_SCRIPT_VERSION in build_freerdp.py (workflow handshake).
-BUILD_SCRIPT_VERSION = 46
+BUILD_SCRIPT_VERSION = 47
 
 
 def log(msg):
@@ -450,7 +460,23 @@ class Toolchain(object):
 
     # -- FFmpeg configure flags --------------------------------------------
 
-    def ffmpeg_configure_flags(self, with_openh264=True):
+    def x264_configure_flags(self):
+        flags = ["--prefix=" + self.prefix, "--enable-pic", "--disable-cli",
+                 "--disable-opencl", "--disable-bashcompletion",
+                 "--enable-shared" if self.shared else "--enable-static"]
+        if self.target == "android":
+            flags += ["--host=" + self.triple, "--disable-asm",
+                      "--extra-ldflags=-Wl,-z,max-page-size=16384"]
+        elif self.target == "ios":
+            flags += ["--host=aarch64-apple-darwin", "--disable-asm"]
+        elif platform.machine().lower() in ("x86_64", "amd64", "i686", "i386"):
+            if not have("nasm"):
+                flags.append("--disable-asm")
+        elif self.host_os == "Darwin":
+            flags.append("--disable-asm")  # no gas-preprocessor.pl required
+        return flags
+
+    def ffmpeg_configure_flags(self, with_openh264=True, with_x264=False):
         f = ["--prefix={0}".format(self.prefix),
              "--disable-doc", "--disable-debug", "--enable-pic",
              "--disable-ffplay"]
@@ -480,6 +506,9 @@ class Toolchain(object):
              "--pkg-config-flags=--static" if not self.shared else
              "--pkg-config=pkg-config",
              "--disable-everything"]
+        if with_x264:
+            # --disable-everything also disables the wrapper itself.
+            f += ["--enable-gpl", "--enable-libx264", "--enable-encoder=libx264"]
         for kind, items in FFMPEG_COMPONENTS.items():
             for it in items:
                 if it == "libopenh264" and not with_openh264:
@@ -757,7 +786,30 @@ def build_cmake_dep(tc, work, name):
     run(["cmake", "--install", build, "--config", "Release"], env=tc.env)
 
 
-def build_ffmpeg(tc, work, with_openh264=True):
+def build_x264(tc, work):
+    src = fetch_source("x264", work)
+    env = dict(tc.env)
+    env["CFLAGS"] = " ".join(tc.cflags)
+    run(["./configure"] + tc.x264_configure_flags(), cwd=src, env=env)
+    make = ["make", "-j{0}".format(tc.jobs)]
+    if tc.target == "android":
+        # Android packages only unversioned .so files. Set the ELF soname
+        # at link time and avoid the upstream self-referencing install link.
+        run(make + ["SONAME=libx264.so", "lib-shared", "install-lib-dev"], cwd=src, env=env)
+        shutil.copy2(os.path.join(src, "libx264.so"), os.path.join(tc.prefix, "lib"))
+    else:
+        run(make, cwd=src, env=env)
+        run(["make", "install"], cwd=src, env=env)
+    save_gpl_license(tc.prefix, "x264", os.path.join(src, "COPYING"))
+
+
+def save_gpl_license(prefix, name, source):
+    directory = os.path.join(prefix, "share", "media-gpl")
+    os.makedirs(directory, exist_ok=True)
+    shutil.copyfile(source, os.path.join(directory, name + "-COPYING.txt"))
+
+
+def build_ffmpeg(tc, work, with_openh264=True, with_x264=False):
     # On the mobile targets FFmpeg does not get the libopenh264 wrapper: its
     # configure probes openh264 through pkg-config with a link test that has
     # repeatedly failed to work against a cross-built static C++ library.
@@ -768,12 +820,20 @@ def build_ffmpeg(tc, work, with_openh264=True):
     if tc.target == "ios" and tc.ios_platform.startswith("SIMULATOR"):
         raise SystemExit("FFmpeg/OpenH264 are built for the iOS device SDK only; "
                          "use --edition standard for simulator targets.")
+    if with_x264 and not os.path.isfile(os.path.join(tc.prefix, "lib", "pkgconfig", "x264.pc")):
+        raise SystemExit("Build x264 in the media-gpl prefix before configuring FFmpeg")
     src = fetch_source("ffmpeg", work)
     env = dict(tc.env)
-    flags = tc.ffmpeg_configure_flags(with_openh264)
+    flags = tc.ffmpeg_configure_flags(with_openh264, with_x264)
     run(["./configure"] + flags, cwd=src, env=env)
+    if with_x264:
+        with open(os.path.join(src, "config_components.h")) as fh:
+            if "#define CONFIG_LIBX264_ENCODER 1" not in fh.read():
+                raise SystemExit("FFmpeg did not enable the libx264 encoder")
     run(["make", "-j{0}".format(tc.jobs)], cwd=src, env=env)
     run(["make", "install"], cwd=src, env=env)
+    if with_x264:
+        save_gpl_license(tc.prefix, "ffmpeg", os.path.join(src, "COPYING.GPLv2"))
 
 
 # ---------------------------------------------------------------------------
@@ -826,6 +886,7 @@ EDITION_VCPKG_FEATURES = {
     "ffmpeg": ["ffmpeg", "usb"],
     "openh264": ["openh264", "usb"],
     "media": ["media", "usb"],
+    "media-gpl": ["media", "usb", "x264"],
 }
 
 
@@ -915,6 +976,9 @@ def build_windows_vcpkg(prefix, arch, jobs, profile="full", edition="media",
                 if fn.lower().endswith(".exe"):
                     shutil.copy2(os.path.join(root, fn),
                                  os.path.join(bindir, fn))
+    if edition == "media-gpl":
+        for name in ("x264", "ffmpeg"):
+            save_gpl_license(prefix, name, os.path.join(tri, "share", name, "copyright"))
     log("vcpkg deps flattened into {0}".format(prefix))
 
 
@@ -1017,9 +1081,9 @@ def fix_prefix_rpaths(prefix, target):
         log("install names / rpaths fixed on {0} files".format(n))
 
 
-def write_manifest(prefix, label, built):
+def write_manifest(prefix, label, built, edition):
     lines = ["# pyfreerdpnative dependency prefix", "label={0}".format(label),
-             "edition={0}".format(label.rsplit("-", 1)[-1])]
+             "edition={0}".format(edition)]
     for name in built:
         lines.append("{0}={1}".format(name, SOURCES[name]["version"]))
     with open(os.path.join(prefix, "DEPS-MANIFEST.txt"), "w") as fh:
@@ -1041,18 +1105,19 @@ def main():
     p.add_argument("--prefix", help="install prefix (default build/deps/<label>)")
     p.add_argument("--work", help="download/extract dir (default: temp)")
     p.add_argument("--jobs", type=int, default=ncpu())
-    p.add_argument("--only", help="comma list of components: cjson,uriparser,sso-mib,libusb,openh264,ffmpeg")
+    p.add_argument("--only", help="comma list of components: cjson,uriparser,sso-mib,libusb,openh264,x264,ffmpeg")
     p.add_argument("--win-crt", default="dynamic",
                    choices=("dynamic", "static"),
                    help="Windows only: 'static' uses the <arch>-windows-static "
                         "vcpkg triplet, required when FreeRDP is built with "
                         "--win-crt static (legacy Windows targets).")
-    p.add_argument("--edition", choices=("standard", "ffmpeg", "openh264", "media"),
+    p.add_argument("--edition", choices=tuple(EDITION_VCPKG_FEATURES),
                    default="media",
                    help="standard: no media/USB deps (Windows: only "
                         "OpenSSL/zlib/cJSON/uriparser from vcpkg). ffmpeg: FFmpeg + "
                         "libusb. openh264: OpenH264 + libusb. media "
-                        "(default): FFmpeg with libopenh264 + OpenH264 + libusb.")
+                        "(default): FFmpeg with libopenh264 + OpenH264 + libusb. "
+                        "media-gpl: media plus GPL FFmpeg with libx264.")
     p.add_argument("--profile", choices=("minimal", "full"), default="full",
                    help="full adds the SDL3 client libraries on Windows (vcpkg "
                         "'sdl' feature); no effect elsewhere.")
@@ -1089,19 +1154,26 @@ def main():
         print_hashes(work)
         return 0
 
+    if args.edition == "media-gpl" and args.target == "ios" and args.ios_platform != "OS64":
+        raise SystemExit("media-gpl requires an iOS arm64 device build (OS64)")
+    if args.edition != "media-gpl" and os.path.isdir(os.path.join(prefix, "share", "media-gpl")):
+        raise SystemExit("Use a separate dependency prefix for media-gpl")
+    if (args.edition == "media-gpl" and args.target == "host"
+            and platform.system() == "Windows" and args.win_crt == "static"):
+        raise SystemExit("media-gpl requires the dynamic Windows CRT and shared codec DLLs")
     log("target={0} label={1} prefix={2} jobs={3}".format(
         args.target, label, prefix, args.jobs))
 
     if args.target == "host" and platform.system() == "Windows":
         build_windows_vcpkg(prefix, args.arch, args.jobs, args.profile,
                             args.edition, args.win_crt)
-        write_manifest(prefix, label, [])
+        write_manifest(prefix, label, [], args.edition)
         return 0
     cross = args.target in ("android", "ios")
     if args.edition == "standard" and not cross and platform.system() == "Darwin":
         log("edition standard: no source dependencies to build on this "
             "platform (system OpenSSL is used); nothing to do")
-        write_manifest(prefix, label, [])
+        write_manifest(prefix, label, [], args.edition)
         return 0
 
     require_tools(["make", "pkg-config"])
@@ -1110,7 +1182,8 @@ def main():
     wanted = {"standard": set(),
               "ffmpeg": {"libusb", "ffmpeg"},
               "openh264": {"libusb", "openh264"},
-              "media": {"libusb", "openh264", "ffmpeg"}}[args.edition]
+              "media": {"libusb", "openh264", "ffmpeg"},
+              "media-gpl": {"libusb", "openh264", "x264", "ffmpeg"}}[args.edition]
     if cross:
         # winpr needs a JSON library (FreeRDP 3.31+) and must not find the
         # host's: build cJSON for the target in every edition.
@@ -1128,18 +1201,22 @@ def main():
     if "sso-mib" in only:
         build_sso_mib(tc, work)
         built.append("sso-mib")
-    # Order matters: FFmpeg links libopenh264 via pkg-config.
+    # Order matters: FFmpeg finds the selected encoders via pkg-config.
     if "libusb" in only:
         build_libusb(tc, work)
         built.append("libusb")
     if "openh264" in only:
         build_openh264(tc, work)
         built.append("openh264")
+    if "x264" in only:
+        build_x264(tc, work)
+        built.append("x264")
     if "ffmpeg" in only:
-        build_ffmpeg(tc, work, with_openh264=("openh264" in only))
+        build_ffmpeg(tc, work, with_openh264=("openh264" in only or args.edition == "media-gpl"),
+                     with_x264=args.edition == "media-gpl")
         built.append("ffmpeg")
     fix_prefix_rpaths(prefix, args.target)
-    write_manifest(prefix, label, built)
+    write_manifest(prefix, label, built, args.edition)
     log("done: {0}".format(", ".join(built)))
     return 0
 

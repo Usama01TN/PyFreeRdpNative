@@ -23,6 +23,7 @@ name: build-freerdp
 #     ffmpeg     FFmpeg (LGPL): H.264/MJPEG decode, AAC/Opus, swscale; + libusb
 #     openh264   OpenH264: H.264 encode + decode; + libusb
 #     media      FFmpeg (with libopenh264) + OpenH264 + libusb
+#     media-gpl  explicit dispatch only, adds x264 and GPL FFmpeg to media
 #
 # Two independent build profiles are produced for every platform:
 #   minimal  size-optimised libraries only (MinSizeRel, stripped, SONAME-only
@@ -68,11 +69,11 @@ on:
         type: choice
         options: [both, minimal, full]
       editions:
-        description: "Which media editions to produce"
+        description: "Choose an edition (all builds the four non-x264 editions, media-gpl opts into GPL FFmpeg + x264)"
         required: false
         default: "all"
         type: choice
-        options: [all, standard, ffmpeg, openh264, media]
+        options: [all, standard, ffmpeg, openh264, media, media-gpl]
       win_target:
         description: "Minimum Windows version for the Windows builds (8.1/7 are UNTESTED)"
         required: false
@@ -203,7 +204,7 @@ jobs:
             *)       echo 'profiles=["minimal","full"]' >> "$GITHUB_OUTPUT" ;;
           esac
           case "${EDITIONS}" in
-            standard|ffmpeg|openh264|media) echo "editions=[\"${EDITIONS}\"]" >> "$GITHUB_OUTPUT" ;;
+            standard|ffmpeg|openh264|media|media-gpl) echo "editions=[\"${EDITIONS}\"]" >> "$GITHUB_OUTPUT" ;;
             *) echo 'editions=["standard","ffmpeg","openh264","media"]' >> "$GITHUB_OUTPUT" ;;
           esac
           echo "legacy_linux=${LEGACY_LINUX:-yes}" >> "$GITHUB_OUTPUT"
@@ -342,7 +343,7 @@ jobs:
           # Fails fast (with an explanation) if scripts/ is stale relative to
           # this workflow, instead of dying deep inside a CMake configure.
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 46
+            python scripts/$s.py --require-version 47
           done
 
       # ---- dependencies ---------------------------------------------------
@@ -841,6 +842,7 @@ jobs:
               standard) echo "Media:        none (built-in codecs only)" ;;
               ffmpeg)   echo "Media:        FFmpeg (H.264/MJPEG decode, AAC/Opus DSP, swscale; no H.264 encoder), libusb (urbdrc, camera)" ;;
               openh264) echo "Media:        OpenH264 (H.264 encode + decode), libusb (urbdrc)" ;;
+              media-gpl) echo "Media:        GPL FFmpeg + x264 + OpenH264 + libusb" ;;
               media)    echo "Media:        FFmpeg + OpenH264 (H.264 encode/decode, AAC/Opus DSP, swscale), libusb (urbdrc, camera)" ;;
             esac
             case "$RUNNER_OS" in
@@ -1095,7 +1097,7 @@ jobs:
           # Fails fast (with an explanation) if scripts/ is stale relative to
           # this workflow, instead of dying deep inside a CMake configure.
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 46
+            python scripts/$s.py --require-version 47
           done
 
       - name: Install host tools
@@ -1269,15 +1271,20 @@ jobs:
             [ -f "$d/$f$sfx.so" ] || { echo "::error::$f$sfx.so missing from $d"; exit 1; }
           done
           case "${{ matrix.edition }}" in
-            ffmpeg|media)  for f in libavcodec libavutil libavformat libswscale libswresample; do
+            ffmpeg|media|media-gpl)  for f in libavcodec libavutil libavformat libswscale libswresample; do
                              ls $d/$f$sfx.so >/dev/null 2>&1 || { echo "::error::$f$sfx.so missing"; exit 1; }; done ;;
           esac
           case "${{ matrix.edition }}" in
-            openh264|media) ls $d/libopenh264$sfx.so >/dev/null 2>&1 || { echo "::error::libopenh264$sfx.so missing"; exit 1; } ;;
+            openh264|media|media-gpl) ls $d/libopenh264$sfx.so >/dev/null 2>&1 || { echo "::error::libopenh264$sfx.so missing"; exit 1; } ;;
           esac
+          if [ "${{ matrix.edition }}" = media-gpl ]; then
+            test -s "$d/libx264$sfx.so"
+            "$readelf" -d "$d/libavcodec$sfx.so" | grep -F "Shared library: [libx264$sfx.so]"
+            "$nm" -D --defined-only "$d/libx264$sfx.so" | grep x264_encoder_encode
+          fi
           if [ -n "$sfx" ]; then
             for lib in $d/libfreerdp3.so $d/libwinpr3.so $d/libfreerdp-client3.so; do
-              if $readelf -d "$lib" | grep -E "NEEDED.*\[(libcrypto|libssl|libcjson|liburiparser|libav[a-z]*|libopenh264|libc\+\+_shared)\.so\]"; then
+              if $readelf -d "$lib" | grep -E "NEEDED.*\[(libcrypto|libssl|libcjson|liburiparser|libav[a-z]*|libopenh264|libx264|libc\+\+_shared)\.so\]"; then
                 echo "::error::$(basename $lib) still needs a generic vendor soname"; exit 1
               fi
             done
@@ -1405,6 +1412,10 @@ jobs:
               core.h264_context_new.restype = ctypes.c_void_p
               ctx = core.h264_context_new(0); assert ctx, 'h264_context_new (decoder) failed'
               core.h264_context_free(ctypes.c_void_p(ctx)); print('H.264 decoder backend OK')
+          if os.path.exists(os.path.join(libs, 'x264-COPYING.txt')):
+              av = ctypes.CDLL(glob.glob(os.path.join(libs, 'avcodec*.dll'))[0])
+              av.avcodec_find_encoder_by_name.restype = ctypes.c_void_p
+              assert av.avcodec_find_encoder_by_name(b'libx264'), 'libx264 not registered'
           print('OK')
           "@ $libs
             if ($LASTEXITCODE -ne 0) { throw "load test failed for $($pkg.Name)" }
@@ -1457,6 +1468,8 @@ jobs:
             edition: openh264
           - platform: SIMULATORARM64
             edition: media
+          - platform: SIMULATORARM64
+            edition: media-gpl
     env:
       OPENSSL_VERSION: "3.3.2"
     steps:
@@ -1471,7 +1484,7 @@ jobs:
           # Fails fast (with an explanation) if scripts/ is stale relative to
           # this workflow, instead of dying deep inside a CMake configure.
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 46
+            python scripts/$s.py --require-version 47
           done
 
       - name: Install host tools
@@ -1551,6 +1564,12 @@ jobs:
         run: |
           set -e
           d=pyfreerdpnative/_libs/ios/${{ matrix.platform }}
+          need=""
+          sym=""
+          if [ "${{ matrix.edition }}" = media-gpl ]; then
+            need="libavcodec libavformat libswscale libswresample libavutil libopenh264 libx264"
+            sym="_avcodec_find_encoder_by_name"
+          fi
           if [ "$IOS_LINKAGE" = "static" ]; then
             # .a archives: every library is a separate file, media deps too.
             for a in $d/*.a; do
@@ -1563,6 +1582,10 @@ jobs:
             nm "$d/libfreerdp-client3.a" | grep -q "_cliprdr_VirtualChannelEntryEx"
             for f in $need; do ls $d/$f*.a >/dev/null 2>&1 || { echo "::error::$f.a missing from $d"; exit 1; }; done
             if [ -n "$sym" ]; then nm "$d/libfreerdp3.a" | grep -q "$sym" || { echo "::error::libfreerdp3 has no $sym reference"; exit 1; }; fi
+            if [ "${{ matrix.edition }}" = media-gpl ]; then
+              nm "$d/libavcodec.a" | grep -q '_x264_encoder_encode'
+              nm "$d/libx264.a" | grep -q ' T _x264_encoder_encode'
+            fi
             echo "arm64 static archives with client + server channels present (${{ matrix.profile }}, ${{ matrix.edition }})"
           else
             # .dylib: the media deps (static archives) are linked INTO the
@@ -1581,7 +1604,7 @@ jobs:
             nm "$client" | grep -q "_cliprdr_VirtualChannelEntryEx" || { echo "::error::client channels missing"; exit 1; }
             if [ -n "$sym" ]; then nm "$core" | grep -q "$sym" || { echo "::error::libfreerdp3 has no $sym reference (media deps not linked in)"; exit 1; }; fi
             case "${{ matrix.edition }}" in
-              ffmpeg|media)
+              ffmpeg|media|media-gpl)
                 # Internal FFmpeg data must be local to each dylib. An
                 # external arm64 page relocation can fail at link or load.
                 nm -gU "$core" > "$RUNNER_TEMP/ios-core-exports.txt"
@@ -1592,6 +1615,10 @@ jobs:
                 fi
                 ;;
             esac
+            if [ "${{ matrix.edition }}" = media-gpl ]; then
+              nm "$core" | grep -q ' [Tt] _x264_encoder_encode' || {
+                echo "::error::libx264 is missing from the iOS core"; exit 1; }
+            fi
             echo "--- install names / dependencies of $core:"
             otool -L "$core" | head -12
             # Nothing may point at the build machine: every non-system
@@ -1614,7 +1641,12 @@ jobs:
             echo "Repo commit:  $GITHUB_SHA"
             echo "Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo
-            echo "Link order: freerdp-client3 / freerdp-server3, freerdp3, winpr3, openh264, avcodec, avformat, swscale, swresample, avutil, uriparser, cjson, ssl, crypto, (libc++, libobjc, Foundation, CoreFoundation, AVFoundation, CoreMedia, CoreVideo, VideoToolbox)"
+            codecs="avcodec, avformat"
+            if [ "${{ matrix.edition }}" = media-gpl ]; then
+              echo "Media:        GPL FFmpeg + x264 + OpenH264"
+              codecs="avformat, avcodec, x264"
+            fi
+            echo "Link order: freerdp-client3 / freerdp-server3, freerdp3, winpr3, openh264, $codecs, swscale, swresample, avutil, uriparser, cjson, ssl, crypto, (libc++, libobjc, Foundation, CoreFoundation, AVFoundation, CoreMedia, CoreVideo, VideoToolbox)"
             echo "Frameworks: Foundation, Security, CoreFoundation, SystemConfiguration"
           } > pyfreerdpnative/_libs/ios/${{ matrix.platform }}/BUILD-INFO.txt
           mkdir -p "out/$name"
@@ -1691,7 +1723,7 @@ jobs:
         shell: bash
         run: |
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 46
+            python scripts/$s.py --require-version 47
           done
       - uses: actions/setup-java@v5
         with:
@@ -1830,7 +1862,7 @@ jobs:
         shell: bash
         run: |
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 46
+            python scripts/$s.py --require-version 47
           done
       - name: Show toolchain
         run: |
@@ -1917,11 +1949,11 @@ jobs:
         shell: bash
         run: |
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 46
+            python scripts/$s.py --require-version 47
           done
 
       - name: Check the packaging script is the expected version
-        run: python scripts/package_wheels.py --require-version 4
+        run: python scripts/package_wheels.py --require-version 5
 
       - name: Install packaging tools
         run: |
@@ -2010,6 +2042,7 @@ jobs:
           #   pyfreerdpnative-minimal    minimal/standard
           #   pyfreerdpnative-<edition>  full/<edition>
           #   pyfreerdpnative-minimal-<edition>
+          # media-gpl always carries its suffix, even in the full profile.
           # A wheel filename has no slot for the variant, so distinct names
           # are the only way pip can offer more than one.
           # --android-api must match the API_LEVEL the libraries were built

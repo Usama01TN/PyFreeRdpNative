@@ -56,7 +56,7 @@ SYS = platform.system()
 EXT = {"Windows": ".dll", "Darwin": ".dylib"}.get(SYS, ".so")
 
 # Must match BUILD_SCRIPT_VERSION in build_freerdp.py (workflow handshake).
-BUILD_SCRIPT_VERSION = 46
+BUILD_SCRIPT_VERSION = 47
 
 
 RESULTS = []
@@ -254,7 +254,7 @@ def check_channels(paths, media=False, edition="standard", require_modules=False
             subsystems.append(("rdpecam", "avfoundation"))
         if SYS == "Linux" and require_modules:
             subsystems += [("rdpecam", "v4l"), ("audin", "oss"), ("rdpsnd", "oss")]
-        if edition in ("ffmpeg", "media"):
+        if edition in ("ffmpeg", "media", "media-gpl"):
             subsystems.append(("rdpecam", "movie"))
         if any(n == "rdpecam" for n, sub in subsystems):
             want["rdpecam"] = ADDIN_DYNAMIC
@@ -448,6 +448,40 @@ DSP_FORMATS = {"AAC": (0xA106, 2, 44100, 16), "Opus": (0x704F, 2, 48000, 16),
                "PCM": (0x0001, 2, 44100, 16)}
 
 
+def check_x264_encoder(core):
+    """Exercise the RDP compressor itself, including builds without the CLI."""
+    ptr, uint = ctypes.c_void_p, ctypes.c_uint32
+    core.h264_context_new.argtypes = [ctypes.c_int]
+    core.h264_context_new.restype = ptr
+    core.h264_context_free.argtypes = [ptr]
+    core.h264_context_free.restype = None
+    core.h264_context_reset.argtypes = [ptr, uint, uint]
+    core.h264_get_yuv_buffer.argtypes = [ptr, uint, uint, uint, ctypes.POINTER(ptr),
+                                         ctypes.POINTER(uint)]
+    core.h264_compress.argtypes = [ptr, ctypes.POINTER(ptr), ctypes.POINTER(uint)]
+    ctx = core.h264_context_new(1)
+    try:
+        if not ctx or not core.h264_context_reset(ctx, 64, 64):
+            fail("media.x264", "could not initialise H.264 compression")
+            return
+        planes, strides = (ptr * 3)(), (uint * 3)()
+        if core.h264_get_yuv_buffer(ctx, 64, 64, 64, planes, strides) < 0:
+            fail("media.x264", "could not allocate a YUV420 frame")
+            return
+        for i, rows in enumerate((64, 32, 32)):
+            ctypes.memset(planes[i], 128, rows * strides[i])
+        data, size = ptr(), uint()
+        rc = core.h264_compress(ctx, ctypes.byref(data), ctypes.byref(size))
+        # x264 identifies itself in the first frame's unregistered SEI.
+        if rc <= 0 or not data.value or b"x264 - core" not in ctypes.string_at(data, size.value):
+            fail("media.x264", "FreeRDP did not return an x264-encoded keyframe")
+            return
+        ok("media.x264", "FreeRDP compressed a 64x64 frame with x264")
+    finally:
+        if ctx:
+            core.h264_context_free(ctx)
+
+
 def expected_h264_encoder(system, ffmpeg, openh264, deps):
     """
     Whether h264_context_new(compressor=1) must succeed. FFmpeg alone has no
@@ -460,8 +494,8 @@ def expected_h264_encoder(system, ffmpeg, openh264, deps):
 
 
 def check_media(libs, paths, edition="media"):
-    ffmpeg = edition in ("ffmpeg", "media")
-    openh264 = edition in ("openh264", "media")
+    ffmpeg = edition in ("ffmpeg", "media", "media-gpl")
+    openh264 = edition in ("openh264", "media", "media-gpl")
     core = paths.get("freerdp3")
     deps = dyn_deps(core)
     low = " ".join(os.path.basename(d).lower() for d in deps)
@@ -508,6 +542,8 @@ def check_media(libs, paths, edition="media"):
         fail("media.h264", "h264_context_new decoder={0} encoder={1}; expected "
                            "decoder=True encoder={2} for edition {3}".format(
                                results[0], results[1], expect_enc, edition))
+    if edition == "media-gpl":
+        check_x264_encoder(lib)
     if not ffmpeg:
         return  # DSP FFmpeg backend is absent by design in openh264 edition
 
@@ -560,10 +596,21 @@ def check_ffmpeg_libs(libs, edition):
             v >> 16, (v >> 8) & 0xFF, v & 0xFF, missing))
         return
     enc = bool(lib.avcodec_find_encoder_by_name(b"libopenh264"))
-    if enc != (edition == "media"):
+    if enc != (edition in ("media", "media-gpl")):
         fail("ffmpeg.lib", "libopenh264 encoder {0} but edition is {1}".format(
             "present" if enc else "absent", edition))
         return
+    x264 = bool(lib.avcodec_find_encoder_by_name(b"libx264"))
+    if x264 != (edition == "media-gpl"):
+        fail("ffmpeg.lib", "unexpected libx264 availability for " + edition)
+        return
+    if x264:
+        imports = [os.path.basename(dep) for dep in dyn_deps(path)
+                   if "x264" in os.path.basename(dep).lower()]
+        if not imports or not all(os.path.isfile(os.path.join(libs, d)) for d in imports):
+            fail("ffmpeg.x264", "libavcodec must import the packaged x264 library")
+            return
+        ok("ffmpeg.x264", "libx264 encoder registered and dependency staged")
     ok("ffmpeg.lib", "libavcodec {0}.{1}.{2}: h264/mjpeg/aac/opus decoders, "
                      "libopenh264 encoder {3}".format(
                          v >> 16, (v >> 8) & 0xFF, v & 0xFF,
@@ -593,7 +640,7 @@ def synth_audio(tmp, rate=44100, seconds=1):
     return ["-f", "s16le", "-ar", str(rate), "-ac", "1", "-i", pcm]
 
 
-def check_ffmpeg(bins, libs, tmp, with_openh264=True, executables=True):
+def check_ffmpeg(bins, libs, tmp, with_openh264=True, executables=True, with_x264=False):
     ffmpeg = find_exe(bins, "ffmpeg")
     ffprobe = find_exe(bins, "ffprobe")
     if not executables:
@@ -610,13 +657,14 @@ def check_ffmpeg(bins, libs, tmp, with_openh264=True, executables=True):
     ok("ffmpeg.version", out.splitlines()[0])
 
     h264 = None
-    if with_openh264:
+    if with_openh264 or with_x264:
+        encoder = "libx264" if with_x264 else "libopenh264"
         h264 = os.path.join(tmp, "test.h264")
         rc, out = run([ffmpeg, "-hide_banner", "-y"] + synth_video(tmp) +
-                      ["-frames:v", "25", "-c:v", "libopenh264", "-f", "h264", h264],
+                      ["-frames:v", "25", "-c:v", encoder, "-f", "h264", h264],
                       env=env)
         if rc != 0 or not os.path.getsize(h264):
-            fail("ffmpeg.encode_openh264", out.strip()[-1200:])
+            fail("ffmpeg.encode_" + encoder, out.strip()[-1200:])
             return None
         rc, out = run([ffprobe, "-v", "error", "-count_frames", "-show_entries",
                        "stream=codec_name,nb_read_frames", "-of", "csv=p=0", h264],
@@ -624,8 +672,8 @@ def check_ffmpeg(bins, libs, tmp, with_openh264=True, executables=True):
         if rc != 0 or "h264" not in out or ",25" not in out.replace("\n", ""):
             fail("ffmpeg.decode_h264", "ffprobe: {0}".format(out.strip()))
             return None
-        ok("ffmpeg.h264_roundtrip", "25 frames encoded with libopenh264, decoded "
-                                    "with FFmpeg h264")
+        ok("ffmpeg.h264_roundtrip", "25 frames encoded with {0}, decoded "
+                                    "with FFmpeg h264".format(encoder))
     else:
         # No H.264 encoder in the LGPL-only build: prove the video path with
         # MJPEG (the camera channel's format) and confirm h264 decoding is
@@ -1114,7 +1162,7 @@ def main():
                    help="verify the native dependencies and backends of desktop CI builds")
     p.add_argument("--media", action="store_true",
                    help="require the media integration of --edition")
-    p.add_argument("--edition", choices=("standard", "ffmpeg", "openh264", "media"),
+    p.add_argument("--edition", choices=("standard", "ffmpeg", "openh264", "media", "media-gpl"),
                    default="media",
                    help="which media stack the package was built with")
     p.add_argument("--executables", action="store_true")
@@ -1130,6 +1178,8 @@ def main():
                         "Windows native SSPI); off: require it compiled out; "
                         "auto: Linux/Windows or bundled Homebrew krb5 -> on.")
     args = p.parse_args()
+    if args.edition == "media-gpl":
+        args.media = True
     if args.require_version is not None:
         if args.require_version != BUILD_SCRIPT_VERSION:
             sys.stderr.write("{0} is version {1}, workflow expects {2}: stale "
@@ -1169,12 +1219,13 @@ def main():
             check_media(libs, paths, args.edition)
     h264 = None
     if args.media and args.edition != "standard":
-        if args.edition in ("ffmpeg", "media"):
+        if args.edition in ("ffmpeg", "media", "media-gpl"):
             check_ffmpeg_libs(libs, args.edition)
             h264 = check_ffmpeg(bins, libs, tmp,
-                                with_openh264=(args.edition == "media"),
+                                with_openh264=(args.edition in ("media", "media-gpl")),
+                                with_x264=(args.edition == "media-gpl"),
                                 executables=args.executables)
-        if args.edition in ("openh264", "media"):
+        if args.edition in ("openh264", "media", "media-gpl"):
             check_openh264(bins, libs, tmp, h264, executables=args.executables)
         if not args.no_usb:
             check_libusb(bins, libs)
