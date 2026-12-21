@@ -342,7 +342,7 @@ jobs:
           # Fails fast (with an explanation) if scripts/ is stale relative to
           # this workflow, instead of dying deep inside a CMake configure.
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 44
+            python scripts/$s.py --require-version 45
           done
 
       # ---- dependencies ---------------------------------------------------
@@ -422,15 +422,20 @@ jobs:
             for pc in wayland-client wayland-cursor x11; do
               pkg-config --exists "$pc" || echo "::warning::$pc not available in this image"
             done
-            pm_install pipewire-devel libei-devel pam-devel || \
-              echo "::notice::Mutter development files not available on this image"
+            # A missing optional RPM should never trigger the mirror recovery
+            # loop or prevent the independent PAM package from being installed.
+            $PM -y $PMOPTS install pam-devel || echo "::notice::PAM headers unavailable"
+            if $PM -q list libei-devel >/dev/null 2>&1; then
+              pm_install pipewire-devel libei-devel || echo "::notice::Mutter headers unavailable"
+            fi
             # GTK/WebKit (the wlfreerdp/GTK bits) and SDL are optional here.
             pm_install gtk3-devel SDL2-devel SDL2_ttf-devel || \
               echo "::notice::optional GUI packages unavailable in this image"
             # WebKitGTK for the webview AAD login helper (FreeRDP 3.33): the 4.1
             # API, else 4.0 (webkit2gtk3) - the webview library supports both.
-            pm_install webkit2gtk4.1-devel || pm_install webkit2gtk3-devel || \
-              echo "::notice::WebKitGTK unavailable in this image; the webview AAD helper is skipped"
+            webkit=webkit2gtk3-devel
+            if $PM -q list webkit2gtk4.1-devel >/dev/null 2>&1; then webkit=webkit2gtk4.1-devel; fi
+            pm_install "$webkit" || echo "::notice::WebKitGTK unavailable on this image"
             # NSS/NSPR: Qt WebEngine (Chromium) uses the system's for certificates -
             # libQt6WebEngineCore needs libnss3/libsmime3/libnssutil3/libnspr4, and
             # Qt's own wheels do not bundle them either. Runtime packages only: the
@@ -543,8 +548,11 @@ jobs:
             brew list --versions "$pkg" >/dev/null 2>&1 || brew install "$pkg" \
               || { echo "::error::brew install $pkg failed on $(uname -m)"; exit 1; }
           done
-          # cairo: optional image scaler (WITH_CAIRO auto-detected)
-          brew install cairo || echo "::warning::cairo unavailable; WITH_CAIRO will be OFF"
+          # Reuse the runner's Cairo. Upgrading an existing installation
+          # can pull a new Python into conflict with setup-python on Intel.
+          if [ "${{ matrix.edition }}" = standard ] || [ "${{ matrix.edition }}" = openh264 ]; then
+            pkg-config --exists cairo || brew install cairo || echo "::notice::Cairo unavailable"
+          fi
           if [ "${{ matrix.profile }}" = "full" ]; then
             brew install nasm || echo "::warning::nasm unavailable"
             # sdl3 + sdl3_ttf: the sdl-freerdp client, auto-detected
@@ -646,7 +654,7 @@ jobs:
       # compatible upwards - the oldest practical Qt reaches the most users.
       - name: Cache Qt 6.5 (Qt AAD helper)
         if: matrix.profile == 'full' && matrix.win_arch != 'x86' && matrix.win_arch != 'arm64'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/Qt
           key: qt-6.5.3-webengine-${{ runner.os }}-${{ runner.arch }}
@@ -1087,7 +1095,7 @@ jobs:
           # Fails fast (with an explanation) if scripts/ is stale relative to
           # this workflow, instead of dying deep inside a CMake configure.
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 44
+            python scripts/$s.py --require-version 45
           done
 
       - name: Install host tools
@@ -1463,7 +1471,7 @@ jobs:
           # Fails fast (with an explanation) if scripts/ is stale relative to
           # this workflow, instead of dying deep inside a CMake configure.
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 44
+            python scripts/$s.py --require-version 45
           done
 
       - name: Install host tools
@@ -1478,7 +1486,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: openssl-ios-${{ matrix.platform }}
-          key: openssl-${{ env.OPENSSL_VERSION }}-ios-${{ matrix.platform }}-xcode${{ hashFiles('/Applications/Xcode.app/Contents/version.plist') }}
+          key: openssl-${{ env.OPENSSL_VERSION }}-ios13-${{ matrix.platform }}-xcode${{ hashFiles('/Applications/Xcode.app/Contents/version.plist') }}
 
       - name: Cross-build OpenSSL (${{ matrix.openssl_target }})
         if: steps.ssl-cache.outputs.cache-hit != 'true'
@@ -1488,7 +1496,12 @@ jobs:
             "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
           tar xzf openssl.tar.gz
           cd "openssl-${OPENSSL_VERSION}"
-          ./Configure ${{ matrix.openssl_target }} \
+          # Match the FreeRDP and media deployment target on device and simulator.
+          min_os=-miphoneos-version-min=13.0
+          if [ "${{ matrix.platform }}" = SIMULATORARM64 ]; then
+            min_os=-mios-simulator-version-min=13.0
+          fi
+          ./Configure ${{ matrix.openssl_target }} "$min_os" \
             no-shared no-tests no-docs no-dso no-engine \
             --prefix="$GITHUB_WORKSPACE/openssl-ios-${{ matrix.platform }}" \
             --openssldir="$GITHUB_WORKSPACE/openssl-ios-${{ matrix.platform }}/ssl"
@@ -1589,7 +1602,7 @@ jobs:
             echo "Repo commit:  $GITHUB_SHA"
             echo "Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo
-            echo "Link order: freerdp-client3 / freerdp-server3, freerdp3, winpr3, openh264, avcodec, avformat, swscale, swresample, avutil, uriparser, cjson, ssl, crypto, (libc++, AVFoundation, CoreMedia, CoreVideo, VideoToolbox)"
+            echo "Link order: freerdp-client3 / freerdp-server3, freerdp3, winpr3, openh264, avcodec, avformat, swscale, swresample, avutil, uriparser, cjson, ssl, crypto, (libc++, libobjc, Foundation, CoreFoundation, AVFoundation, CoreMedia, CoreVideo, VideoToolbox)"
             echo "Frameworks: Foundation, Security, CoreFoundation, SystemConfiguration"
           } > pyfreerdpnative/_libs/ios/${{ matrix.platform }}/BUILD-INFO.txt
           mkdir -p "out/$name"
@@ -1648,7 +1661,7 @@ jobs:
         shell: bash
         run: |
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 44
+            python scripts/$s.py --require-version 45
           done
       - uses: actions/setup-java@v5
         with:
@@ -1787,7 +1800,7 @@ jobs:
         shell: bash
         run: |
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 44
+            python scripts/$s.py --require-version 45
           done
       - name: Show toolchain
         run: |
@@ -1874,7 +1887,7 @@ jobs:
         shell: bash
         run: |
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 44
+            python scripts/$s.py --require-version 45
           done
 
       - name: Check the packaging script is the expected version

@@ -55,11 +55,13 @@ import hashlib
 import multiprocessing
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 try:
     from urllib.request import urlopen
@@ -170,7 +172,7 @@ FFMPEG_COMPONENTS = {
 # ---------------------------------------------------------------------------
 
 # Must match BUILD_SCRIPT_VERSION in build_freerdp.py (workflow handshake).
-BUILD_SCRIPT_VERSION = 44
+BUILD_SCRIPT_VERSION = 45
 
 
 def log(msg):
@@ -699,13 +701,20 @@ def fix_static_cxx_pc(tc, pc_path):
 
 def build_sso_mib(tc, work):
     """Linux client library for the Microsoft identity broker on the session bus."""
-    require_tools(["meson", "ninja", "gdbus-codegen"])
+    require_tools(["meson", "ninja", "gdbus-codegen", "pkg-config"])
+    # GLib 2.56 and 2.68 generate a binding including gio/gunixfdlist.h.
+    # That header is in gio-unix-2.0, outside gio-2.0's include directory.
+    # Scope these flags to this Meson project, never to FFmpeg or mobile.
+    env = dict(tc.env)
+    unix_flags = subprocess.check_output(
+        ["pkg-config", "--cflags-only-I", "gio-unix-2.0"], env=env).decode().strip()
+    env["CFLAGS"] = (env.get("CFLAGS", "") + " " + unix_flags).strip()
     src = fetch_source("sso-mib", work)
     build = os.path.join(src, "build")
     run(["meson", "setup", build, src, "--prefix", tc.prefix, "--libdir", "lib",
          "--buildtype=release", "-Ddefault_library=shared", "-Ddocumentation=false",
-         "-Dexamples=false", "-Dpkgconfig.relocatable=true"], env=tc.env)
-    run(["ninja", "-C", build, "-j", str(tc.jobs), "install"], env=tc.env)
+         "-Dexamples=false", "-Dpkgconfig.relocatable=true"], env=env)
+    run(["ninja", "-C", build, "-j", str(tc.jobs), "install"], env=env)
 
 
 def build_cmake_dep(tc, work, name):
@@ -820,6 +829,39 @@ EDITION_VCPKG_FEATURES = {
 }
 
 
+def _vcpkg_attempt(cmd, env):
+    """Stream the install log and distinguish transport failures from port failures."""
+    print("\n$ {0}".format(" ".join(cmd)))
+    transport = False
+    permanent = False
+    with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, universal_newlines=True,
+                          errors="replace") as proc:
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            lower = line.lower()
+            if re.search(r"curl operation failed with error code (5|6|7|18|28|35|52|55|56|92)\b",
+                         lower):
+                transport = True
+            if any(err in lower for err in ("certificate verify failed", "hash mismatch",
+                                             "sha512 mismatch", "ssl certificate problem")):
+                permanent = True
+        return proc.wait(), transport and not permanent
+
+
+def run_vcpkg_install(cmd, env):
+    # Some vcpkg versions mark curl 35 as permanent. A fresh process reuses
+    # the download cache and installed ports, with TLS and hashes still checked.
+    for delay in (10, 30, None):
+        rc, retry = _vcpkg_attempt(cmd, env)
+        if rc == 0:
+            return
+        if not retry or delay is None:
+            raise SystemExit("vcpkg install failed (exit {0})".format(rc))
+        log("vcpkg download interrupted. Retrying in {0}s.".format(delay))
+        time.sleep(delay)
+
+
 def build_windows_vcpkg(prefix, arch, jobs, profile="full", edition="media",
                         crt="dynamic"):
     vcpkg_root = (os.environ.get("VCPKG_ROOT")
@@ -851,7 +893,7 @@ def build_windows_vcpkg(prefix, arch, jobs, profile="full", edition="media",
         cmd.append("--x-feature={0}".format(feat))
     if profile == "full":
         cmd.append("--x-feature=sdl")   # sdl-freerdp client
-    run(cmd, env=env)
+    run_vcpkg_install(cmd, env)
     # Flatten to the same <prefix>/{bin,lib,include} shape as source builds
     # so build_freerdp.py can treat all targets alike.
     tri = os.path.join(installed, triplet)
