@@ -308,7 +308,7 @@ CHANNELS = {
 # .github/workflows/*.yml run `--require-version N` first so a stale copy of
 # this script fails in one second with a clear message instead of ten minutes
 # into a CMake configure with baffling errors.
-BUILD_SCRIPT_VERSION = 44
+BUILD_SCRIPT_VERSION = 45
 
 # ---------------------------------------------------------------------------
 # Build profiles
@@ -1718,6 +1718,55 @@ endif()
     print("[patch] qt-aad-helper: Qt location scoped to its directory; optional")
 
 
+def _patch_shadow_dpi(src):
+    """Resolve the optional Win10 function with its correct 32-bit calling convention."""
+    path = os.path.join(src, "server", "shadow", "Win", "win_shadow.c")
+    if not os.path.isfile(path):
+        return
+    with open(path) as fh:
+        text = fh.read()
+    old = "if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) &&"
+    if old not in text:
+        return
+    # Without a matching SDK prototype MSVC assumes cdecl. The x86 import
+    # library exports the WINAPI spelling. Use WinPR's typed lookup, as the
+    # Windows client does, and keep the original legacy fallback below it.
+    if "#include <winpr/library.h>" not in text:
+        text = text.replace("#include <winpr/print.h>",
+                            "#include <winpr/cast.h>\n#include <winpr/library.h>\n"
+                            "#include <winpr/print.h>", 1)
+    code = """typedef BOOL(WINAPI* PyfrdpSetDpiContext)(DPI_AWARENESS_CONTEXT);
+    const HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    const PyfrdpSetDpiContext setDpiContext = user32
+        ? GetProcAddressAs(user32, "SetProcessDpiAwarenessContext", PyfrdpSetDpiContext)
+        : nullptr;
+    if ((!setDpiContext || !setDpiContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) &&"""
+    with open(path, "w") as fh:
+        fh.write(text.replace(old, code, 1))
+
+
+def _patch_camera_frameworks(src):
+    """RDPECAM contributes Objective-C objects to the C freerdp-client target."""
+    path = os.path.join(src, "channels", "rdpecam", "client", "avfoundation",
+                        "CMakeLists.txt")
+    if not os.path.isfile(path):
+        return
+    with open(path) as fh:
+        text = fh.read()
+    anchor = "add_channel_client_subsystem_library("
+    if "PYFRDP_FOUNDATION" in text or anchor not in text:
+        return
+    # FreeRDP 3.35.0 lists the video frameworks only. Link the dependencies
+    # on the object library so they also reach the nested iFreeRDP build.
+    block = """find_library(PYFRDP_FOUNDATION Foundation REQUIRED)
+find_library(PYFRDP_COREFOUNDATION CoreFoundation REQUIRED)
+list(APPEND ${MODULE_PREFIX}_LIBS ${PYFRDP_FOUNDATION} ${PYFRDP_COREFOUNDATION} objc)
+
+"""
+    with open(path, "w") as fh:
+        fh.write(text.replace(anchor, block + anchor, 1))
+
+
 def _patch_apple_channels(src):
     """Darwin has FD_CLOEXEC and SO_NOSIGPIPE instead of Linux socket flags."""
     path = os.path.join(src, "channels", "rdaccess", "client", "rdaccess_main.c")
@@ -1789,6 +1838,7 @@ def patch_source_tree(src, host_os, profile, windows_shadow=None):
     """
     if host_os in ("Darwin", "iOS", "iOS-app"):
         _patch_apple_channels(src)
+        _patch_camera_frameworks(src)
     if host_os in ("Android-app", "iOS-app"):
         _patch_mobile_app_channels(src, host_os.split("-")[0])
     # Upstream bugs the AAD helpers expose, on every platform.
@@ -1804,6 +1854,7 @@ def patch_source_tree(src, host_os, profile, windows_shadow=None):
         return
     if host_os != "Windows" or profile != "full" or windows_shadow is False:
         return
+    _patch_shadow_dpi(src)
     path = os.path.join(src, "server", "shadow", "Win", "CMakeLists.txt")
     if not os.path.isfile(path):
         return
@@ -2702,6 +2753,30 @@ def _macho_deps(path):
     return deps
 
 
+def _macho_local_dep(ref, origin):
+    """Resolve Homebrew imports in the source keg before flattening into _libs."""
+    if ref.startswith(("/opt/homebrew/", "/usr/local/")):
+        return ref if os.path.isfile(ref) else None
+    if not ref.startswith(("@loader_path/", "@rpath/")):
+        return None
+    directory = os.path.dirname(origin)
+    token, suffix = ref.split("/", 1)
+    roots = [directory]
+    if token == "@rpath":
+        # Homebrew dylibs can use @rpath for siblings (e.g. libbrotlidec
+        # imports libbrotlicommon this way) or refer to a different keg.
+        for entry in _macho_rpaths(origin):
+            if entry.startswith(("/opt/homebrew/", "/usr/local/")):
+                roots.append(entry)
+            elif entry == "@loader_path" or entry.startswith("@loader_path/"):
+                roots.append(entry.replace("@loader_path", directory, 1))
+    for root in roots:
+        path = os.path.normpath(os.path.join(root, suffix))
+        if os.path.isfile(path) and not path.startswith(("/usr/lib/", "/System/")):
+            return path
+    return None
+
+
 def bundle_unix_runtime_deps(out_dir, deps_prefix, roots=None,
                              extra_libdirs=None, extra_allow=None):
     """
@@ -2736,6 +2811,9 @@ def bundle_unix_runtime_deps(out_dir, deps_prefix, roots=None,
         return [os.path.join(r, f) for r, _d, fs in os.walk(out_dir)
                 for f in fs if not os.path.islink(os.path.join(r, f))]
 
+    # Resolve relative install names against the importing file's original
+    # directory even after it has been copied into the package.
+    origins = {}
     queue = list(roots) if roots else staged_files()
     seen = set(os.path.basename(p) for p in staged_files())
     copied = []
@@ -2753,11 +2831,13 @@ def bundle_unix_runtime_deps(out_dir, deps_prefix, roots=None,
                 continue
             try:
                 refs = _macho_deps(f)
-                # Homebrew dylibs reference their dependencies by absolute
-                # paths into other formulae, including OpenSC, krb5 and SDL3.
                 for ref in refs:
-                    if ref.startswith(("/opt/homebrew/", "/usr/local/")) and os.path.isfile(ref):
-                        available.setdefault(os.path.basename(ref), ref)
+                    name = os.path.basename(ref)
+                    if name in seen or name in available:
+                        continue
+                    resolved = _macho_local_dep(ref, origins.get(f, f))
+                    if resolved:
+                        available[name] = resolved
                 deps = [os.path.basename(d) for d in refs]
             except subprocess.CalledProcessError:
                 continue
@@ -2768,6 +2848,7 @@ def bundle_unix_runtime_deps(out_dir, deps_prefix, roots=None,
             srcp = os.path.realpath(available[dep])
             dst = os.path.join(out_dir, dep)
             shutil.copy2(srcp, dst)
+            origins[dst] = srcp
             copied.append(dep)
             queue.append(dst)
     print("[deps] bundled {0} runtime libraries from {1}: {2}".format(
@@ -2785,6 +2866,9 @@ def bundle_unix_runtime_deps(out_dir, deps_prefix, roots=None,
                 continue
             for ref in refs:
                 base = os.path.basename(ref)
+                if (base not in seen and ref.startswith(("@rpath/", "@loader_path/"))
+                        and base.endswith(".dylib")):
+                    raise SystemExit("[deps] missing {0} imported by {1}".format(ref, f))
                 if base in seen and ref != "@rpath/" + base and (
                         ref.startswith(("/opt/homebrew/", "/usr/local/"))
                         or (deps_prefix and ref.startswith(deps_prefix))

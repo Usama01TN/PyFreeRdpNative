@@ -533,3 +533,129 @@ def test_missing_transitive_dependency_fails_packaging(tmp_path, monkeypatch):
                         lambda *args, **kwargs: b"\tlibmissing.so.1 => not found\n")
     with pytest.raises(SystemExit, match="libmissing"):
         b.vendor_linux_system_libs(str(tmp_path))
+
+
+def test_sso_mib_uses_gio_unix_headers_only_for_its_own_build(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(SCRIPTS)
+    import build_deps as deps
+
+    tc = SimpleNamespace(prefix=str(tmp_path), env={"CFLAGS": "-fPIC"}, jobs=2)
+    calls = []
+
+    def pkg_config(cmd, env):
+        assert cmd == ["pkg-config", "--cflags-only-I", "gio-unix-2.0"]
+        return b"-I/usr/include/gio-unix-2.0\n"
+
+    monkeypatch.setattr(deps, "require_tools", lambda names: None)
+    monkeypatch.setattr(deps, "fetch_source", lambda name, work: str(tmp_path))
+    monkeypatch.setattr(deps.subprocess, "check_output", pkg_config)
+    monkeypatch.setattr(deps, "run", lambda cmd, env: calls.append((cmd[0], env["CFLAGS"])))
+    deps.build_sso_mib(tc, str(tmp_path))
+    assert calls == [(tool, "-fPIC -I/usr/include/gio-unix-2.0") for tool in ("meson", "ninja")]
+    assert tc.env == {"CFLAGS": "-fPIC"}
+
+
+@pytest.mark.parametrize("system", ["iOS", "iOS-app", "Darwin"])
+def test_camera_frameworks_reach_the_channel_target(tmp_path, system):
+    b = _build_script()
+    d = tmp_path / "channels" / "rdpecam" / "client" / "avfoundation"
+    d.mkdir(parents=True)
+    path = d / "CMakeLists.txt"
+    path.write_text("set(${MODULE_PREFIX}_LIBS winpr freerdp ${AVFOUNDATION_FRAMEWORK})\n"
+                    "add_channel_client_subsystem_library(${MODULE_PREFIX})\n")
+    if system == "iOS-app":
+        app = tmp_path / "client" / "iOS" / "cmake" / "ExternalFreeRDP.cmake"
+        app.parent.mkdir(parents=True)
+        app.write_text("set(FREERDP_EXTRA_CMAKE_ARGS)\n")
+    for _ in range(2):
+        b.patch_source_tree(str(tmp_path), system, "full")
+    text = path.read_text()
+    if system == "iOS-app":
+        assert app.read_text().count("-DCHANNEL_RDPECAM_CLIENT:BOOL=ON") == 1
+    assert text.count("find_library(PYFRDP_FOUNDATION Foundation REQUIRED)") == 1
+    assert text.count("find_library(PYFRDP_COREFOUNDATION CoreFoundation REQUIRED)") == 1
+    assert text.index("${PYFRDP_FOUNDATION} ${PYFRDP_COREFOUNDATION} objc") < text.index(
+        "add_channel_client_subsystem_library")
+
+
+def test_shadow_uses_winapi_for_optional_dpi_function(tmp_path):
+    b = _build_script()
+    d = tmp_path / "server" / "shadow" / "Win"
+    d.mkdir(parents=True)
+    path = d / "win_shadow.c"
+    src = ("#include <winpr/print.h>\n"
+           "if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) &&\n"
+           "    !SetProcessDPIAware())\n")
+    path.write_text(src)
+    b.patch_source_tree(str(tmp_path), "Windows", "full", windows_shadow=False)
+    assert path.read_text() == src
+    for _ in range(2):
+        b.patch_source_tree(str(tmp_path), "Windows", "full")
+    text = path.read_text()
+    assert "BOOL(WINAPI*" in text
+    assert text.count('GetProcAddressAs(user32, "SetProcessDpiAwarenessContext"') == 1
+    assert "!SetProcessDpiAwarenessContext(" not in text
+    assert "!SetProcessDPIAware()" in text
+
+
+@pytest.mark.parametrize("token", ["@rpath", "@loader_path"])
+def test_macos_bundle_finds_transitive_siblings(tmp_path, monkeypatch, token):
+    b = _build_script()
+    out = tmp_path / "_libs"
+    keg = tmp_path / "lib"
+    out.mkdir()
+    keg.mkdir()
+    decoder = "libbrotlidec.1.dylib"
+    common = "libbrotlicommon.1.dylib"
+    (out / "client.dylib").touch()
+    (keg / decoder).write_bytes(b"decoder")
+    (keg / common).write_bytes(b"common")
+    imports = {"client.dylib": ["@rpath/" + decoder], decoder: [token + "/" + common],
+               common: ["/usr/lib/libSystem.B.dylib"]}
+    changes = []
+    monkeypatch.setattr(b.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(b, "_macho_deps", lambda p: imports[os.path.basename(p)])
+    monkeypatch.setattr(b, "_macho_rpaths", lambda p: [])
+    monkeypatch.setattr(b.subprocess, "check_call", changes.append)
+    b.bundle_unix_runtime_deps(str(out), None, extra_libdirs=[str(keg)],
+                               extra_allow=("libbrotlidec.",))
+    assert (out / common).read_bytes() == b"common"
+    assert ["install_name_tool", "-id", "@rpath/" + common, str(out / common)] in changes
+    if token == "@loader_path":
+        assert ["install_name_tool", "-change", token + "/" + common,
+                "@rpath/" + common, str(out / decoder)] in changes
+    (out / common).unlink()
+    with pytest.raises(SystemExit, match="libbrotlicommon"):
+        b.bundle_unix_runtime_deps(str(out), None)
+
+
+@pytest.mark.parametrize("message,delays", [
+    ("error: curl operation failed with error code 35 (SSL connect error).", [10, 30]),
+    ("curl operation failed with error code 35: certificate verify failed", []),
+    ("curl operation failed with error code 56\nSHA512 mismatch", []),
+    ("error: building cjson:x64-windows failed with: BUILD_FAILED", []),
+])
+def test_vcpkg_retries_only_interrupted_downloads(monkeypatch, message, delays):
+    monkeypatch.syspath_prepend(SCRIPTS)
+    import build_deps as deps
+
+    slept = []
+    monkeypatch.setattr(deps.time, "sleep", slept.append)
+    cmd = [sys.executable, "-c", "import sys; print(sys.argv[1]); sys.exit(1)", message]
+    with pytest.raises(SystemExit, match="vcpkg install failed"):
+        deps.run_vcpkg_install(cmd, os.environ)
+    assert slept == delays
+
+
+def test_vcpkg_stops_retrying_after_success(monkeypatch):
+    monkeypatch.syspath_prepend(SCRIPTS)
+    import build_deps as deps
+
+    attempts = iter([(1, True), (0, False)])
+    slept = []
+    monkeypatch.setattr(deps.time, "sleep", slept.append)
+    monkeypatch.setattr(deps, "_vcpkg_attempt", lambda cmd, env: next(attempts))
+    deps.run_vcpkg_install(["vcpkg", "install"], {})
+    assert slept == [10]
