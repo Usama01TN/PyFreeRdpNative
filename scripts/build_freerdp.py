@@ -308,7 +308,7 @@ CHANNELS = {
 # .github/workflows/*.yml run `--require-version N` first so a stale copy of
 # this script fails in one second with a clear message instead of ten minutes
 # into a CMake configure with baffling errors.
-BUILD_SCRIPT_VERSION = 45
+BUILD_SCRIPT_VERSION = 46
 
 # ---------------------------------------------------------------------------
 # Build profiles
@@ -3460,6 +3460,34 @@ def copy_android_stl(target, abi):
 IOS_PLATFORMS = ("OS64", "SIMULATOR64", "SIMULATORARM64")
 
 
+def ios_media_link_options(build_dir, deps_prefix, ios_static):
+    """Keep the static media dependencies usable inside iOS shared libraries."""
+    if ios_static or not deps_prefix:
+        return []
+    opts = []
+    lines = []
+    if deps_has_ffmpeg(deps_prefix):
+        # Both freerdp and the RDPECAM movie backend link static FFmpeg.
+        # Its internal tables (e.g. ff_mpa_freq_tab) use direct arm64 page
+        # relocations. If the core exports them, ld can bind the client's
+        # references to another dylib instead of extracting its local copy
+        # from libavcodec.a. Leave the public av* and sw* APIs alone.
+        lines.append('add_link_options("LINKER:-unexported_symbol,_ff_*")')
+    if deps_has_openh264(deps_prefix):
+        # OpenH264 is C++ but FreeRDP links with the C driver. Preserve both
+        # ways of supplying libc++ even when FFmpeg is also enabled.
+        opts.append("-DCMAKE_C_STANDARD_LIBRARIES=-lc++")
+        lines.append("link_libraries(c++)")
+    if lines:
+        # ios.toolchain.cmake overwrites CMAKE_SHARED_LINKER_FLAGS. Apply
+        # both requirements after project() through a single include.
+        hook = os.path.join(build_dir, "pyfreerdpnative-ios-media.cmake")
+        with open(hook, "w") as fh:
+            fh.write("\n".join(lines) + "\n")
+        opts.append("-DCMAKE_PROJECT_INCLUDE={0}".format(hook))
+    return opts
+
+
 def build_ios(src, jobs, profile, enable_channels=None,
               disable_channels=None, channels_enabled=True,
               ios_platform="OS64", deps_prefix=None, ios_static=False):
@@ -3503,37 +3531,7 @@ def build_ios(src, jobs, profile, enable_channels=None,
         opts += ["-DCMAKE_FIND_ROOT_PATH={0}".format(deps_prefix),
                  "-DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=BOTH",
                  "-DWITH_CAIRO=OFF"]
-        if not ios_static and deps_has_openh264(deps_prefix):
-            # The iOS dependencies are static archives folded into the
-            # dylibs, and OpenH264 is C++. FreeRDP is a C project, so its
-            # shared libraries are linked with clang (not clang++) and the
-            # C++ runtime is not pulled in automatically -> "operator new",
-            # "___cxa_*", "std::terminate", "___gxx_personality_v0"
-            # undefined for arm64.
-            #
-            # NB: NOT via CMAKE_SHARED_LINKER_FLAGS. cmake/ios.toolchain.cmake
-            # does an unconditional
-            #   set(CMAKE_SHARED_LINKER_FLAGS "-rpath @executable_path/...")
-            # which shadows any -D value, so a flag passed that way is
-            # silently dropped (that is why the first attempt changed
-            # nothing). CMAKE_C_STANDARD_LIBRARIES is untouched by the
-            # toolchain and is appended to every C link line - exactly the
-            # "always link this" hook. (macOS/Android use a shared
-            # libopenh264 that carries its own libc++ dependency.)
-            # Two independent hooks the toolchain cannot shadow:
-            #  1. CMAKE_C_STANDARD_LIBRARIES is appended by CMake itself to
-            #     every C link line (<LINK_LIBRARIES> expansion).
-            #  2. CMAKE_PROJECT_INCLUDE runs a snippet right after FreeRDP's
-            #     project() call; link_libraries(c++) there adds libc++ to
-            #     every target defined afterwards, i.e. all of them.
-            opts += ["-DCMAKE_C_STANDARD_LIBRARIES=-lc++"]
-            hook = os.path.join(build_dir, "pyfreerdpnative-link-libcxx.cmake")
-            with open(hook, "w") as fh:
-                fh.write("# pyfreerdpnative: OpenH264 (C++) is linked statically into the\n"
-                         "# FreeRDP dylibs; FreeRDP is a C project so libc++ must be\n"
-                         "# added explicitly.\n"
-                         "link_libraries(c++)\n")
-            opts += ["-DCMAKE_PROJECT_INCLUDE={0}".format(hook)]
+    opts += ios_media_link_options(build_dir, deps_prefix, ios_static)
     opts += [
         # Shared (.dylib) by default so the libraries can be embedded in an
         # app bundle as a signed framework and loaded with dlopen / ctypes -

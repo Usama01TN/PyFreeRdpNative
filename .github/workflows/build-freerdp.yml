@@ -342,7 +342,7 @@ jobs:
           # Fails fast (with an explanation) if scripts/ is stale relative to
           # this workflow, instead of dying deep inside a CMake configure.
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 45
+            python scripts/$s.py --require-version 46
           done
 
       # ---- dependencies ---------------------------------------------------
@@ -1095,7 +1095,7 @@ jobs:
           # Fails fast (with an explanation) if scripts/ is stale relative to
           # this workflow, instead of dying deep inside a CMake configure.
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 45
+            python scripts/$s.py --require-version 46
           done
 
       - name: Install host tools
@@ -1471,7 +1471,7 @@ jobs:
           # Fails fast (with an explanation) if scripts/ is stale relative to
           # this workflow, instead of dying deep inside a CMake configure.
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 45
+            python scripts/$s.py --require-version 46
           done
 
       - name: Install host tools
@@ -1580,6 +1580,18 @@ jobs:
             nm "$server" | grep -q " T _cliprdr_server_context_new" || { echo "::error::server channels missing"; exit 1; }
             nm "$client" | grep -q "_cliprdr_VirtualChannelEntryEx" || { echo "::error::client channels missing"; exit 1; }
             if [ -n "$sym" ]; then nm "$core" | grep -q "$sym" || { echo "::error::libfreerdp3 has no $sym reference (media deps not linked in)"; exit 1; }; fi
+            case "${{ matrix.edition }}" in
+              ffmpeg|media)
+                # Internal FFmpeg data must be local to each dylib. An
+                # external arm64 page relocation can fail at link or load.
+                nm -gU "$core" > "$RUNNER_TEMP/ios-core-exports.txt"
+                nm -u "$client" > "$RUNNER_TEMP/ios-client-imports.txt"
+                if grep -E '(^|[[:space:]])_ff_' "$RUNNER_TEMP/ios-core-exports.txt" "$RUNNER_TEMP/ios-client-imports.txt"; then
+                  echo "::error::Private FFmpeg symbols cross the iOS dylib boundary"
+                  exit 1
+                fi
+                ;;
+            esac
             echo "--- install names / dependencies of $core:"
             otool -L "$core" | head -12
             # Nothing may point at the build machine: every non-system
@@ -1598,7 +1610,7 @@ jobs:
           mkdir -p out
           {
             echo "FreeRDP ref:  $FREERDP_REF"
-            echo "Platform:     iOS ${{ matrix.platform }} (static, OpenSSL ${OPENSSL_VERSION}, $(xcodebuild -version | head -1))"
+            echo "Platform:     iOS ${{ matrix.platform }} ($IOS_LINKAGE, OpenSSL ${OPENSSL_VERSION}, $(xcodebuild -version | head -1))"
             echo "Repo commit:  $GITHUB_SHA"
             echo "Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo
@@ -1612,12 +1624,30 @@ jobs:
 
       - name: Upload artifact
         id: upload
+        continue-on-error: true
         uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.pkg.outputs.name }}
           path: ${{ steps.pkg.outputs.file }}
           if-no-files-found: error
           retention-days: 30
+
+      # A runner DNS outage can interrupt CreateArtifact after the build
+      # passed. Retry this job's unique artifact once, then fail normally.
+      - name: Wait before retrying the iOS upload
+        if: steps.upload.outcome == 'failure'
+        run: sleep 20
+
+      - name: Retry iOS artifact upload
+        id: upload_retry
+        if: steps.upload.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.pkg.outputs.name }}
+          path: ${{ steps.pkg.outputs.file }}
+          if-no-files-found: error
+          retention-days: 30
+          overwrite: true
 
       - name: Upload diagnostics on failure
         if: failure()
@@ -1635,7 +1665,7 @@ jobs:
           {
             echo "### ios-${{ matrix.label }} — FreeRDP $FREERDP_REF (${{ matrix.profile }}, ${{ matrix.edition }}, ${IOS_LINKAGE})"
             echo
-            echo "**Download:** ${{ steps.upload.outputs.artifact-url }}"
+            echo "**Download:** ${{ steps.upload_retry.outputs.artifact-url || steps.upload.outputs.artifact-url }}"
           } >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------
@@ -1661,7 +1691,7 @@ jobs:
         shell: bash
         run: |
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 45
+            python scripts/$s.py --require-version 46
           done
       - uses: actions/setup-java@v5
         with:
@@ -1800,7 +1830,7 @@ jobs:
         shell: bash
         run: |
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 45
+            python scripts/$s.py --require-version 46
           done
       - name: Show toolchain
         run: |
@@ -1887,7 +1917,7 @@ jobs:
         shell: bash
         run: |
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 45
+            python scripts/$s.py --require-version 46
           done
 
       - name: Check the packaging script is the expected version
