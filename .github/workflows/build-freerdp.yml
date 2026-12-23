@@ -1755,7 +1755,8 @@ jobs:
         run: |
           python scripts/build_freerdp.py --target android-apk \
             --apk-abis "${{ inputs.apk_abis || 'armeabi-v7a,arm64-v8a,x86,x86_64' }}" \
-            --ref "$FREERDP_REF" --jobs "$(nproc)"
+            --ref "$FREERDP_REF" --jobs "$(nproc)" \
+            --apk-keystore "$RUNNER_TEMP/pyfreerdpnative-release.keystore"
 
       - name: Inspect and verify the APKs
         run: |
@@ -1800,7 +1801,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: afreerdp-apk-${{ env.FREERDP_REF }}
-          path: build/android-apk/*
+          path: build/android-apk/*.apk
           if-no-files-found: error
           retention-days: 30
 
@@ -2333,7 +2334,10 @@ jobs:
           for d in staging/*/; do
             count=$((count + 1))
             name=$(basename "$d")
-            if [ -d "$d/_libs" ] || [ -d "$d/_bin" ]; then
+            if [[ "$name" == afreerdp-apk-* ]]; then
+              # Only publish APKs from this artifact, even if it has extra files.
+              find "$d" -maxdepth 1 -type f -name '*.apk' -exec mv {} release/ \;
+            elif [ -d "$d/_libs" ] || [ -d "$d/_bin" ]; then
               # a library package: zip the directory, named after the artifact
               (cd "$d" && zip -qr "../../release/$name.zip" .)
             elif { has_app=false; for a in "$d"/*.app "$d"/*/*.app; do [ -d "$a" ] && has_app=true; done; $has_app; }; then
@@ -2341,7 +2345,7 @@ jobs:
               # (e.g. ifreerdp-3.35.0-OS64.zip), unsigned unless --sign-ios-app
               (cd "$d" && zip -qr --symlinks "../../release/$name.zip" .)
             else
-              # wheels, sdists, the aFreeRDP .apk files: already plain files
+              # wheels and sdists: already plain files
               find "$d" -maxdepth 1 -type f -exec mv {} release/ \;
             fi
           done
