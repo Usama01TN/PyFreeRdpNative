@@ -4,15 +4,15 @@ build_freerdp.py - fetch + compile FreeRDP (client + server), copy artifacts
                    into pyfreerdpnative/_libs/.
 
 Usage:
-    python -m pyfreerdpnative.scripts.build_freerdp [--ref 3.35.0]
-                                              [--prefix /opt/freerdp]
-                                              [--target {host,android,ios}]
-                                              [--abi arm64-v8a]
-                                              [--jobs 8]
-                                              [--profile {full,client-only,server-only,minimal}]
-                                              [--enable-channel NAME ...]
-                                              [--disable-channel NAME ...]
-                                              [--no-channels] [--list-channels]
+    python scripts/build_freerdp.py [--ref 3.35.1]
+                                    [--prefix /opt/freerdp]
+                                    [--target {host,android,ios}]
+                                    [--abi arm64-v8a]
+                                    [--jobs 8]
+                                    [--profile {full,client-only,server-only,minimal}]
+                                    [--enable-channel NAME ...]
+                                    [--disable-channel NAME ...]
+                                    [--no-channels] [--list-channels]
 
 Profiles
 --------
@@ -80,7 +80,7 @@ import sys
 import tempfile
 
 REPO_URL = "https://github.com/FreeRDP/FreeRDP.git"
-DEFAULT_REF = "3.35.0"  # old versions: "3.33.0", "3.32.2", "3.16.0"
+DEFAULT_REF = "3.35.1"  # old versions: "3.33.0", "3.32.2", "3.16.0"
 
 
 # ---------------------------------------------------------------------------
@@ -206,7 +206,7 @@ def fetch_source(ref, dest):
 # ---------------------------------------------------------------------------
 
 # Channel table, taken from channels/*/ChannelOptions.cmake in FreeRDP
-# 3.35.0. Keys are the CMake channel names (CHANNEL_<NAME> after upper()).
+# 3.35.1. Keys are the CMake channel names (CHANNEL_<NAME> after upper()).
 #
 #   type    : "static" (goes over the MCS/static virtual channel layer),
 #             "dynamic" (needs drdynvc), "device" (needs rdpdr).
@@ -301,14 +301,14 @@ CHANNELS = {
                      note="TCP tunnelling over a static channel, upstream "
                           "default OFF"),
     "sshagent": dict(type="dynamic", client=True,  server=False, default=False,
-                     note="ssh-agent forwarding, upstream default OFF"),
+                     note="ssh-agent forwarding, unavailable on Windows"),
 }
 
 # Bumped whenever the CLI/behaviour changes in a way the workflows depend on.
 # .github/workflows/*.yml run `--require-version N` first so a stale copy of
 # this script fails in one second with a clear message instead of ten minutes
 # into a CMake configure with baffling errors.
-BUILD_SCRIPT_VERSION = 47
+BUILD_SCRIPT_VERSION = 48
 
 # ---------------------------------------------------------------------------
 # Build profiles
@@ -599,7 +599,7 @@ def stage_aad_helpers(prefixes, libs_dir, qt_prefix=None):
 def sdl_available(host_os, deps_prefix=None):
     """
     Which SDL the sdl-freerdp client can be built against: "sdl3", "sdl2" or
-    False. FreeRDP 3.35.0 prefers SDL3 and keeps a deprecated SDL2 client as a
+    False. FreeRDP 3.35.1 prefers SDL3 and keeps a deprecated SDL2 client as a
     fallback (client/SDL/CMakeLists.txt auto-detects both); distributions
     older than SDL3 - Ubuntu 24.04, for instance - only ship SDL2.
     """
@@ -751,6 +751,8 @@ def resolve_channels(profile, host_os, enable=None, disable=None):
         plats = spec.get("platforms")
         if name == "rdaccess" and host_os == "Windows" and name in enable:
             raise SystemExit("rdaccess requires Unix sockets and is unsupported on Windows")
+        if name == "sshagent" and host_os == "Windows" and name in enable:
+            raise SystemExit("SSH agent forwarding is unsupported on Windows")
         if plats and host_os not in plats and name not in enable:
             result.append((name, False, False, False))
             continue
@@ -883,7 +885,8 @@ def verify_client_table(build_dir, opts, host_os, deps_prefix):
         required.extend(b + "_freerdp_rdpecam_client_subsystem_entry" for b in backends)
     if "-DWITH_CUPS=ON" in opts:
         required.append("cups_freerdp_printer_client_subsystem_entry")
-    for key, backend in (("WITH_OSS", "oss"), ("WITH_SDL_AUDIO", "sdl")):
+    for key, backend in (("WITH_OSS", "oss"), ("WITH_SDL_AUDIO", "sdl"),
+                         ("WITH_IOSAUDIO", "ios")):
         if "-D{0}=ON".format(key) in opts:
             for name in ("rdpsnd", "audin"):
                 if "-DCHANNEL_{0}_CLIENT=ON".format(name.upper()) in opts:
@@ -1148,6 +1151,9 @@ def feature_options(host_os, deps_prefix, opts):
         extra.append(switch("WITH_CUPS", unix and selected("PRINTER")))
     elif client:
         extra.append(switch("WITH_CLIPRDR_FILE_WIN32", selected("CLIPRDR")))
+    if host_os == "iOS":
+        # FreeRDP 3.35.1 gates both native audio backends on this switch.
+        extra.append(switch("WITH_IOSAUDIO", selected("AUDIN") or selected("RDPSND")))
     if host_os == "Linux" and client:
         sso = (deps_has(deps_prefix, "sso-mib") or _pkg_config_has("sso-mib >= 0.5.0"))
         extra += [switch("WITH_SSO_MIB", sso),
@@ -1796,7 +1802,7 @@ def _patch_camera_frameworks(src):
     anchor = "add_channel_client_subsystem_library("
     if "PYFRDP_FOUNDATION" in text or anchor not in text:
         return
-    # FreeRDP 3.35.0 lists the video frameworks only. Link the dependencies
+    # FreeRDP 3.35.1 lists the video frameworks only. Link the dependencies
     # on the object library so they also reach the nested iFreeRDP build.
     block = """find_library(PYFRDP_FOUNDATION Foundation REQUIRED)
 find_library(PYFRDP_COREFOUNDATION CoreFoundation REQUIRED)

@@ -98,7 +98,7 @@ def test_prototypes_have_types():
 
 @pytest.mark.needs_lib
 def test_loader_binds_and_calls(api):
-    assert api.version()
+    assert api.version() == constants.FREERDP_VERSION_FULL
     assert api.library_of("freerdp_connect") == "freerdp3"
     assert api.library_of("freerdp_client_context_new") == "freerdp-client3"
     assert api.library_of("Stream_New") == "winpr3"

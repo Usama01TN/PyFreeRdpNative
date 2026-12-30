@@ -26,7 +26,7 @@ for name, flags in (("cliprdr", STATIC | ENTRYEX), ("rdpgfx", DYNAMIC), ("drive"
 
 Server-side channels are plain functions: `api.has("cliprdr_server_context_new")`.
 
-## Channels added to the default client set in 3.35.0
+## Channels added to the default client set in 3.35
 
 The build selects the available client implementations. An application still
 chooses which channels to request when it connects.

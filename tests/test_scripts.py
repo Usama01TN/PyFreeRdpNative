@@ -760,7 +760,7 @@ def test_gpl_artifacts_cannot_replace_default_wheels(monkeypatch):
     assert w.package_name("minimal", "standard") == "pyfreerdpnative-minimal"
     assert w.package_name("full", "media-gpl") == "pyfreerdpnative-media-gpl"
     assert w.package_name("minimal", "media-gpl") == "pyfreerdpnative-minimal-media-gpl"
-    base = "freerdp-3.35.0-linux-x86_64-full-media"
+    base = "freerdp-3.35.1-linux-x86_64-full-media"
     gpl = base + "-gpl"
     for suffix in ("", ".zip", ".tar.gz", "-static", "-win8.1-dynamic-v143"):
         assert w.variant_of(base + suffix) == ("full", "media")
@@ -809,3 +809,56 @@ def test_workflow_requires_explicit_x264_selection(tmp_path):
             assert editions == ["standard", "ffmpeg", "openh264", "media"]
         else:
             assert editions == [choice]
+
+
+def test_freerdp_release_pins_match_generated_headers():
+    """The native build, workflow triggers and both wheel helpers must agree."""
+    from pyfreerdpnative import constants
+    from pyfreerdpnative.freerdp import version as freerdp
+    from pyfreerdpnative.winpr import version as winpr
+
+    ref = _build_script().DEFAULT_REF
+    assert ref == constants.FREERDP_VERSION == constants.WINPR_VERSION
+    assert ref == freerdp.FREERDP_VERSION == winpr.WINPR_VERSION
+    assert ref == "{0}.{1}.{2}".format(freerdp.FREERDP_VERSION_MAJOR,
+                                      freerdp.FREERDP_VERSION_MINOR,
+                                      freerdp.FREERDP_VERSION_REVISION)
+
+    def github_file(*parts):
+        with open(os.path.join(ROOT, ".github", *parts), encoding="utf-8") as fh:
+            return fh.read()
+
+    workflow = github_file("workflows", "build-freerdp.yml")
+    dispatch = workflow.split("freerdp_ref:", 1)[1].split("profiles:", 1)[0]
+    assert 'default: "' + ref + '"' in dispatch
+    assert "inputs.freerdp_ref || '" + ref + "'" in workflow
+    assert "PYFREERDP_FREERDP_REF:-" + ref + "}" in github_file(
+        "cibw-scripts", "get_freerdp_version.sh")
+    assert 'else { "' + ref + '" }' in github_file(
+        "cibw-scripts", "before_all_windows.ps1")
+
+
+def test_ios_audio_follows_the_selected_client_channels(tmp_path):
+    b = _build_script()
+    for disabled in ([], ["audin"], ["rdpsnd"], ["audin", "rdpsnd"]):
+        opts = b.cmake_options_for("minimal", "iOS", disable_channels=disabled)
+        active = [ch for ch in ("audin", "rdpsnd") if ch not in disabled]
+        assert "-DWITH_IOSAUDIO=" + ("ON" if active else "OFF") in opts
+    assert not any("WITH_IOSAUDIO" in opt for opt in b.cmake_options_for("minimal", "Darwin"))
+    table = tmp_path / "channels" / "client" / "tables.c"
+    table.parent.mkdir(parents=True)
+    table.write_text("ios_freerdp_audin_client_subsystem_entry\n")
+    opts = ["-DWITH_CLIENT_CHANNELS=ON", "-DWITH_IOSAUDIO=ON",
+            "-DCHANNEL_AUDIN_CLIENT=ON", "-DCHANNEL_RDPSND_CLIENT=ON"]
+    with pytest.raises(SystemExit, match="ios_freerdp_rdpsnd_client_subsystem_entry"):
+        b.verify_client_table(str(tmp_path), opts, "iOS", None)
+    table.write_text(table.read_text() + "ios_freerdp_rdpsnd_client_subsystem_entry\n")
+    b.verify_client_table(str(tmp_path), opts, "iOS", None)
+
+
+def test_windows_rejects_unsupported_ssh_agent():
+    b = _build_script()
+    with pytest.raises(SystemExit, match="SSH agent forwarding is unsupported on Windows"):
+        b.resolve_channels("full", "Windows", enable=["sshagent"])
+    assert ("sshagent", True, True, False) in b.resolve_channels(
+        "full", "Linux", enable=["sshagent"])

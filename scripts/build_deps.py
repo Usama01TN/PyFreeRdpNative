@@ -76,7 +76,7 @@ except ImportError:  # Py2
 # ---------------------------------------------------------------------------
 
 SOURCES = {
-    # FreeRDP 3.35.0, packaging/flatpak/modules/{uriparser,sso-mib}.json
+    # FreeRDP 3.35.1, packaging/flatpak/modules/{uriparser,sso-mib}.json
     "uriparser": {
         "version": "1.0.3",
         "url": "https://github.com/uriparser/uriparser/releases/download/"
@@ -182,7 +182,7 @@ FFMPEG_COMPONENTS = {
 # ---------------------------------------------------------------------------
 
 # Must match BUILD_SCRIPT_VERSION in build_freerdp.py (workflow handshake).
-BUILD_SCRIPT_VERSION = 47
+BUILD_SCRIPT_VERSION = 48
 
 
 def log(msg):

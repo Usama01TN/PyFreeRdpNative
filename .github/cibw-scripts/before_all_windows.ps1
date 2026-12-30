@@ -25,7 +25,7 @@ if (-not (Test-Path $vcpkg)) {
 # (~40 min -> ~3 min on warm cache).
 $env:VCPKG_BINARY_SOURCES = "clear;x-gha,readwrite"
 
-$ref = if ($env:PYFREERDP_FREERDP_REF) { $env:PYFREERDP_FREERDP_REF } else { "3.35.0" }
+$ref = if ($env:PYFREERDP_FREERDP_REF) { $env:PYFREERDP_FREERDP_REF } else { "3.35.1" }
 $prefix = Join-Path $env:TEMP "freerdp-prefix"
 $deps = Join-Path $PROJECT_DIR "build/deps/windows-x64-standard"
 

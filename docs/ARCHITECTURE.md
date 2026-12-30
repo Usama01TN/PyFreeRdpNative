@@ -71,7 +71,7 @@ every later field of large structs like `rdpContext` and `rdpSettings`:
 
 To verify a layout against a target ABI, compile a C program with the same
 headers and compare `sizeof` and `offsetof` with the corresponding ctypes
-sizes and field offsets. The FreeRDP 3.35.0 mirror defines 931 concrete
+sizes and field offsets. The FreeRDP 3.35.1 mirror defines 931 concrete
 struct and union layouts. Symbolic types such as `ctypes.c_long` resolve to
 the native width when Python imports them.
 

@@ -28,7 +28,7 @@ Cross-install from a desktop into the app's Python site-packages:
 ```bash
 pip install --platform android_24_arm64_v8a --only-binary :all: \
     --target app/src/main/python pyfreerdpnative \
-    --find-links https://github.com/Usama01TN/PyFreeRdpNative/releases/expanded_assets/freerdp-libs-3.35.0
+    --find-links https://github.com/Usama01TN/PyFreeRdpNative/releases/expanded_assets/freerdp-libs-3.35.1
 ```
 
 Then `load()` finds `pyfreerdpnative/_libs` inside the app and `dlopen`s from
@@ -88,6 +88,12 @@ previous aFreeRDP first — signing keys differ).
 iOS makefile targets the device SDK only). Media dependencies are linked *into*
 the FreeRDP dylibs; `libc++` is linked explicitly because OpenH264 is C++ and
 FreeRDP is a C project. `ios_linkage: static` gives `.a` archives instead.
+
+FreeRDP 3.35.1 uses `WITH_IOSAUDIO` for both audio playback (`rdpsnd`) and
+microphone capture (`audin`). The library build enables it when either
+client channel is selected and checks the corresponding entry in the
+client addin table. For static builds, link AVFoundation, CoreAudio and
+AudioToolbox as listed in the artifact's `BUILD-INFO.txt`.
 
 **Wheels:** `pyfreerdpnative-…-py3-none-ios_13_0_arm64_iphoneos.whl` (PEP 730).
 

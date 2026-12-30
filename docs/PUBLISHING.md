@@ -5,7 +5,7 @@ Two workflows; the second consumes the first.
 ## `build-freerdp.yml` — build, generate, package, release
 
 Runs on push to `main`, on release, and manually. For the FreeRDP tag it is
-given (default `3.35.0`) it:
+given (default `3.35.1`) it:
 
 1. builds the libraries for every desktop platform, Android ABI and iOS
    platform, in every `profile × edition` combination selected;
@@ -56,7 +56,7 @@ For a review build leave `publish_release` unchecked. The default `all`
 matrix and release builds continue to produce the original editions.
 
 For local packaging, put the staged `_libs` inside a directory named
-`artifacts/freerdp-3.35.0-<platform>-<profile>-media-gpl/`. Run
+`artifacts/freerdp-3.35.1-<platform>-<profile>-media-gpl/`. Run
 `python scripts/package_wheels.py artifacts/ --edition media-gpl --profile full -o dist/`
 or use `--all-variants` to package both profiles together. The packager
 keeps the generic source archive free of staged x264 binaries.
@@ -76,13 +76,15 @@ and build instructions for each release. The dependency pins are in
 
 ## Version bumps
 
-- **FreeRDP version:** change the `freerdp_ref` default in `build-freerdp.yml`
-  and re-run `scripts/gen_bindings.py` (CI's `bindings-up-to-date` job fails
-  until the committed package matches the new headers).
-- **Package version:** `version` in `pyproject.toml`. Every variant shares it.
-- **Build scripts:** `BUILD_SCRIPT_VERSION` in the three build scripts and
-  `--require-version` in both workflows move together; the handshake fails
-  fast when they disagree. `package_wheels.py` has its own
+- For a FreeRDP update, set both the `freerdp_ref` input and the `FREERDP_REF`
+  fallback in `build-freerdp.yml`. Match `DEFAULT_REF` in `scripts/build_freerdp.py`
+  and the defaults in `.github/cibw-scripts/get_freerdp_version.sh` and
+  `before_all_windows.ps1`. Regenerate the bindings from that tag using
+  `scripts/gen_bindings.py` and run `pytest`. The installed wheel check compares
+  the loaded library's version with the generated header version.
+- The Python package version lives in `pyproject.toml` and is shared by all variants.
+- Change `BUILD_SCRIPT_VERSION` in the three build scripts together with
+  `--require-version` in both workflows. The packaging script has its own
   `PACKAGE_SCRIPT_VERSION`.
 
 ## Checklist before a release
