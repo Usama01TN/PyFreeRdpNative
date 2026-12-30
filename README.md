@@ -1,6 +1,6 @@
 # pyfreerdpnative
 
-**Python ctypes bindings and matching native libraries for [FreeRDP 3.35.0](https://github.com/FreeRDP/FreeRDP/releases/tag/3.35.0).**
+**Python ctypes bindings and matching native libraries for [FreeRDP 3.35.1](https://github.com/FreeRDP/FreeRDP/releases/tag/3.35.1).**
 
 See [the build guide](scripts/BUILD.md#quick-start-linux--macos) to build a
 native package from source. [Channel support](scripts/BUILD.md#channels)
@@ -68,13 +68,13 @@ so there is no per-interpreter build):
 
 ```bash
 pip install pyfreerdpnative \
-  --find-links https://github.com/Usama01TN/PyFreeRdpNative/releases/expanded_assets/freerdp-libs-3.35.0
+  --find-links https://github.com/Usama01TN/PyFreeRdpNative/releases/expanded_assets/freerdp-libs-3.35.1
 ```
 
 pip picks the wheel for your OS and architecture. Or install a file directly:
 
 ```bash
-pip install https://github.com/Usama01TN/PyFreeRdpNative/releases/download/freerdp-libs-3.35.0/pyfreerdpnative-0.3.0-py3-none-win_amd64.whl
+pip install https://github.com/Usama01TN/PyFreeRdpNative/releases/download/freerdp-libs-3.35.1/pyfreerdpnative-0.3.0-py3-none-win_amd64.whl
 ```
 
 ### Variants
@@ -150,7 +150,7 @@ whichever library exports it, with `restype`/`argtypes` from the header:
 api.library_of("freerdp_connect")          # 'freerdp3'
 api.library_of("Stream_New")               # 'winpr3'
 api.libs["freerdp-client3"]                # the raw ctypes.CDLL, if you need it
-api.version()                              # '3.35.0'
+api.version()                              # '3.35.1'
 ```
 
 Because argument types are enforced, passing a plain `int` where a
@@ -201,7 +201,7 @@ basic_connect.main(["basic_connect", "10.0.0.5", "alice", "secret"])
 `scripts/gen_bindings.py` preprocesses the headers with `cpp`, parses them with
 pycparser, and emits Python. It handles the things a naive translation gets
 wrong — `ALIGN64` fields, `#pragma pack`, `sizeof()` in array bounds, ctypes'
-array-type caching. The 3.35.0 mirror contains 255 header modules and
+array-type caching. The 3.35.1 mirror contains 255 header modules and
 2,972 function prototypes. CI regenerates the bindings from the pinned
 FreeRDP tag on every push and fails if the committed package differs, so
 layouts can never drift from the libraries.
@@ -211,7 +211,7 @@ pip install pycparser
 python scripts/gen_bindings.py \
     --include <freerdp>/include --include <freerdp>/winpr/include \
     --include <build>/include   --include <build>/winpr/include \
-    --out pyfreerdpnative --version 3.35.0
+    --out pyfreerdpnative --version 3.35.1
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -236,7 +236,7 @@ ruff check scripts tests pyfreerdpnative/examples
 ## Versioning
 
 The package version tracks the Python layer. The FreeRDP version is the
-release tag (`freerdp-libs-3.35.0`) and `api.version()` at runtime. Struct
+release tag (`freerdp-libs-3.35.1`) and `api.version()` at runtime. Struct
 layouts are specific to a FreeRDP release: never mix a wheel's `pyfreerdpnative`
 with libraries from a different FreeRDP build.
 

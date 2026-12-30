@@ -61,7 +61,7 @@ on:
       freerdp_ref:
         description: "FreeRDP git ref (tag/branch/sha) to build"
         required: false
-        default: "3.35.0"
+        default: "3.35.1"
       profiles:
         description: "Which build profiles to produce"
         required: false
@@ -160,7 +160,7 @@ env:
   # Keep Python's own output in order with cmake's in the job log.
   PYTHONUNBUFFERED: "1"
   # Defaults for non-dispatch triggers. Dispatch inputs override below.
-  FREERDP_REF: ${{ inputs.freerdp_ref || '3.35.0' }}
+  FREERDP_REF: ${{ inputs.freerdp_ref || '3.35.1' }}
   PROFILES: ${{ inputs.profiles || 'both' }}
   EDITIONS: ${{ inputs.editions || 'all' }}
   # Default (non-dispatch triggers, and the ticked box) is to build it.
@@ -170,7 +170,7 @@ env:
   # glibc 2.17 (manylinux2014 / CentOS 7) is NOT buildable for FreeRDP
   # 3.31 - see the linux-legacy job for the two blocking reasons. Left
   # here so it can be tried again when FreeRDP's requirements change.
-  LEGACY_LINUX: ${{ inputs.legacy_linux || 'no' }}
+  LEGACY_LINUX: "no"
   # Android: "yes" renames vendored libraries to unique sonames (see the
   # android job); default keeps the original names, like the aFreeRDP APK.
   ANDROID_UNIQUE_SONAMES: "no"
@@ -189,10 +189,8 @@ jobs:
     outputs:
       profiles: ${{ steps.sel.outputs.profiles }}
       editions: ${{ steps.sel.outputs.editions }}
-      # glibc 2.17 (manylinux2014) wheels. ON by default; set LEGACY_LINUX=no
-      # in the workflow env block to skip it. (There is no dispatch input:
-      # the event already declares 15, above GitHub's limit of 10.) The image is
-      # end-of-life, so the job may not fail the run - see continue-on-error.
+      # The legacy glibc 2.17 job is controlled by the workflow env block.
+      # It stays disabled for FreeRDP 3.35.1.
       legacy_linux: ${{ steps.sel.outputs.legacy_linux }}
     steps:
       - id: sel
@@ -207,8 +205,8 @@ jobs:
             standard|ffmpeg|openh264|media|media-gpl) echo "editions=[\"${EDITIONS}\"]" >> "$GITHUB_OUTPUT" ;;
             *) echo 'editions=["standard","ffmpeg","openh264","media"]' >> "$GITHUB_OUTPUT" ;;
           esac
-          echo "legacy_linux=${LEGACY_LINUX:-yes}" >> "$GITHUB_OUTPUT"
-          echo "building profiles: ${PROFILES:-both}, editions: ${EDITIONS:-all}, glibc2.17: ${LEGACY_LINUX:-yes}"
+          echo "legacy_linux=${LEGACY_LINUX:-no}" >> "$GITHUB_OUTPUT"
+          echo "building profiles: ${PROFILES:-both}, editions: ${EDITIONS:-all}, glibc2.17: ${LEGACY_LINUX:-no}"
 
   # ---------------------------------------------------------------------------
   # Desktop hosts. One job per (OS, arch); each runs the script with
@@ -343,7 +341,7 @@ jobs:
           # Fails fast (with an explanation) if scripts/ is stale relative to
           # this workflow, instead of dying deep inside a CMake configure.
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 47
+            python scripts/$s.py --require-version 48
           done
 
       # ---- dependencies ---------------------------------------------------
@@ -1097,7 +1095,7 @@ jobs:
           # Fails fast (with an explanation) if scripts/ is stale relative to
           # this workflow, instead of dying deep inside a CMake configure.
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 47
+            python scripts/$s.py --require-version 48
           done
 
       - name: Install host tools
@@ -1484,7 +1482,7 @@ jobs:
           # Fails fast (with an explanation) if scripts/ is stale relative to
           # this workflow, instead of dying deep inside a CMake configure.
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 47
+            python scripts/$s.py --require-version 48
           done
 
       - name: Install host tools
@@ -1646,7 +1644,7 @@ jobs:
               echo "Media:        GPL FFmpeg + x264 + OpenH264"
               codecs="avformat, avcodec, x264"
             fi
-            echo "Link order: freerdp-client3 / freerdp-server3, freerdp3, winpr3, openh264, $codecs, swscale, swresample, avutil, uriparser, cjson, ssl, crypto, (libc++, libobjc, Foundation, CoreFoundation, AVFoundation, CoreMedia, CoreVideo, VideoToolbox)"
+            echo "Link order: freerdp-client3 / freerdp-server3, freerdp3, winpr3, openh264, $codecs, swscale, swresample, avutil, uriparser, cjson, ssl, crypto, (libc++, libobjc, Foundation, CoreFoundation, AVFoundation, CoreAudio, AudioToolbox, CoreMedia, CoreVideo, VideoToolbox)"
             echo "Frameworks: Foundation, Security, CoreFoundation, SystemConfiguration"
           } > pyfreerdpnative/_libs/ios/${{ matrix.platform }}/BUILD-INFO.txt
           mkdir -p "out/$name"
@@ -1723,7 +1721,7 @@ jobs:
         shell: bash
         run: |
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 47
+            python scripts/$s.py --require-version 48
           done
       - uses: actions/setup-java@v5
         with:
@@ -1863,7 +1861,7 @@ jobs:
         shell: bash
         run: |
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 47
+            python scripts/$s.py --require-version 48
           done
       - name: Show toolchain
         run: |
@@ -1950,7 +1948,7 @@ jobs:
         shell: bash
         run: |
           for s in build_freerdp build_deps validate_build; do
-            python scripts/$s.py --require-version 47
+            python scripts/$s.py --require-version 48
           done
 
       - name: Check the packaging script is the expected version
@@ -2179,7 +2177,10 @@ jobs:
           assert hits, 'no libfreerdp3 in ' + d + ': ' + repr(sorted(os.listdir(d))[:10])
           f = ctypes.CDLL(hits[0], mode=ctypes.RTLD_GLOBAL)
           f.freerdp_get_version_string.restype = ctypes.c_char_p
-          print('installed wheel loads FreeRDP', f.freerdp_get_version_string().decode())
+          native = f.freerdp_get_version_string().decode()
+          expected = pyfreerdpnative.constants.FREERDP_VERSION_FULL
+          assert native == expected, f'wheel has FreeRDP {native}, bindings expect {expected}'
+          print('installed wheel loads FreeRDP', native)
           ")
                 rm -rf /tmp/wv
                 ;;
@@ -2342,7 +2343,7 @@ jobs:
               (cd "$d" && zip -qr "../../release/$name.zip" .)
             elif { has_app=false; for a in "$d"/*.app "$d"/*/*.app; do [ -d "$a" ] && has_app=true; done; $has_app; }; then
               # the iFreeRDP .app is a directory tree: ship it as one zip
-              # (e.g. ifreerdp-3.35.0-OS64.zip), unsigned unless --sign-ios-app
+              # (e.g. ifreerdp-3.35.1-OS64.zip), unsigned unless --sign-ios-app
               (cd "$d" && zip -qr --symlinks "../../release/$name.zip" .)
             else
               # wheels and sdists: already plain files

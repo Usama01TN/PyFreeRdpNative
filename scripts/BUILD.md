@@ -1,7 +1,7 @@
 # Native build system
 
-> **FreeRDP 3.35.0.** The generated `pyfreerdpnative/` package is the
-> 3.35.0 one. The `bindings-up-to-date` job re-checks it on every push.
+> The bindings in `pyfreerdpnative/` are generated from **FreeRDP 3.35.1**.
+> The `bindings-up-to-date` job re-checks them on every push.
 
 
 > This document covers building the **FreeRDP libraries**. The Python side
@@ -68,9 +68,9 @@ Inside the image it writes explicit `vault.centos.org` repositories (CentOS 7
 is EOL; the stock repo files carry only a dead mirrorlist) and installs
 **devtoolset-11**: GCC 10, the image default, rejects FreeRDP 3.31's
 `_Pragma()` use in `winpr/platform.h`. devtoolset was only ever published for
-x86_64, which is why this floor is x86_64-only. It is **enabled by default** but marked `continue-on-error`: the image is
-end-of-life, so if it breaks the other three floors still publish. Set
-`LEGACY_LINUX: no` in the workflow env to skip it entirely.
+x86_64, which is why this floor is x86_64-only. The legacy job is disabled
+by default. If explicitly enabled, it uses `continue-on-error` so failures
+do not block the three supported glibc floors.
 
 Not covered: musl systems (Alpine) need `musllinux` wheels from an Alpine
 toolchain.
@@ -93,7 +93,7 @@ opus, jpeg, png, webp, uriparser) from source, so they ignore
 ```bash
 # aFreeRDP APK  (needs a JDK and ANDROID_HOME; the NDK comes from the SDK
 # manager at the version client/Android/Studio/build.gradle asks for)
-python scripts/build_freerdp.py --target android-apk --ref 3.35.0
+python scripts/build_freerdp.py --target android-apk --ref 3.35.1
 #   -> build/android-apk/*.apk   (per-ABI splits + a universal APK)
 
 # iFreeRDP app  (macOS + Xcode)
@@ -161,7 +161,7 @@ Keep the edition-specific dependency prefix and save each completed `_libs`
 directory separately before switching editions. The build rejects mixed
 prefixes and staging directories.
 
-FreeRDP 3.35.0 uses its FFmpeg video backend for x264. The opt-in build
+FreeRDP 3.35.1 uses its FFmpeg video backend for x264. The opt-in build
 selects `libx264` by name for software H.264 compression. Hardware requests
 and decoder selection follow FreeRDP's normal order. Desktop validation
 checks that FFmpeg registers the encoder, loads the staged x264 library
@@ -536,15 +536,14 @@ Summary. Additionally the `links` job attaches every artifact to the rolling
 pre-release `freerdp-libs-<freerdp_ref>` on each push to `main`, on
 `workflow_dispatch` with `publish_release`, and on `release: published`, so
 there are permanent download URLs of the form
-`https://github.com/<owner>/<repo>/releases/download/freerdp-libs-3.35.0/freerdp-3.35.0-<platform>-<profile>.tar.gz`
-(`.zip` on Windows).
+`https://github.com/<owner>/<repo>/releases/download/freerdp-libs-3.35.1/freerdp-3.35.1-<platform>-<profile>-<edition>.zip`.
 
 ## Reproducibility
 
 Sources are pinned by version and SHA-256 (`KNOWN_HASHES`); `vcpkg.json` pins
 a registry baseline (resolved at build time against the runner's vcpkg clone,
 falling back to its HEAD if the pinned commit is absent - the chosen commit is
-printed and stored in the diagnostics); FreeRDP is pinned by tag (`--ref`, default 3.35.0). CI
+printed and stored in the diagnostics); FreeRDP is pinned by tag (`--ref`, default 3.35.1). CI
 caches `build/deps/<label>` keyed on the hash of `build_deps.py` +
 `vcpkg.json`, so a dependency change rebuilds everything and nothing else does.
 To bump a dependency: change the version in `SOURCES`, run
